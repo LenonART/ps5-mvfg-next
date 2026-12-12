@@ -21,9 +21,12 @@
  *      after it, with the time since the arm moment;
  *   4. where the memory functions the hooks call really are in the game process, which one the slot resolves to,
  *      and whether 13.00's 0x800299610 is any of them (or even mapped) on this firmware;
- *   5. that every function m2inj needs resolves (it waits forever for a missing one).
+ *   5. that every function m2inj needs resolves (it waits forever for a missing one);
+ *   6. the upscaler the game uses (the fallback, or PSSR);
+ *   7. on a Pro, which PSSR library runs: run it with "Enhance PSSR Image Quality" on and off to see PSSR 2.0.
  */
 #include <sys/stat.h>
+#include <dirent.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -327,6 +330,138 @@ static const char *sym_name(uint64_t a) {
     return 0;
 }
 
+/* ---- [7] which PSSR library the game runs (2026-12-12) ----
+ * PSSR on a Pro is the system library libScePsml_mfsr2: the game's PSSR wrapper calls it through two GOT slots
+ * (native/m3b3/mvfg.inc es_size_hook / es_write_hook). PS5 Pro firmware with "Enhance PSSR Image Quality"
+ * (Settings > Screen and Video > Video Output) runs PSSR 2.0 through the same game code. To tell which one runs,
+ * this logs what the slots resolve to (module + offset, a hash of the first bytes of each function) and every
+ * libScePsml* file on the console (size + hash of the whole file) and whether the game has it loaded. Two runs, the
+ * setting on and off: different hashes or offsets = the setting swaps the library. Read-only, like the rest. */
+#define VA_PSML_GOT_SIZE 0xa3eb360u  /* the words its dispatch needs */
+#define VA_PSML_GOT_WRITE 0xa3eb368u /* writes the dispatch */
+#define PSML_MAX 24
+#define PSML_SPAN UINT64_C(0x4000000) /* a function this far past a module's base is not in it */
+struct psml_mod {
+    char path[160];
+    const char *name; /* basename, inside path */
+    long size;
+    uint64_t file_hash;
+    uintptr_t mapbase; /* 0: not loaded in the game */
+};
+static struct psml_mod g_psml[PSML_MAX];
+static int g_npsml = 0;
+static char g_psml_summary[200] = "not checked (the game closed during the watch)";
+
+static uint64_t fnv_mem(pid_t pid, uintptr_t a, size_t n, int *ok) {
+    uint8_t b[256];
+    if (n > sizeof(b))
+        n = sizeof(b);
+    *ok = rd(pid, a, b, n) == 0;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+static int fnv_file(const char *path, uint64_t *h, long *size) {
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    static uint8_t b[0x10000];
+    *h = 0xcbf29ce484222325ull;
+    *size = 0;
+    ssize_t n;
+    while ((n = read(fd, b, sizeof(b))) > 0) {
+        for (ssize_t i = 0; i < n; i++)
+            *h = (*h ^ b[i]) * 0x100000001b3ull;
+        *size += n;
+    }
+    close(fd);
+    return n < 0 ? -1 : 0;
+}
+static void psml_add(pid_t pid, const char *dir, const char *name) {
+    for (int i = 0; i < g_npsml; i++)
+        if (strcmp(g_psml[i].name, name) == 0)
+            return; /* the same module from another directory: the first one found is listed */
+    if (g_npsml >= PSML_MAX)
+        return;
+    struct psml_mod *m = &g_psml[g_npsml++];
+    memset(m, 0, sizeof(*m));
+    if (dir)
+        snprintf(m->path, sizeof(m->path), "%s/%s", dir, name);
+    else
+        snprintf(m->path, sizeof(m->path), "%s", name);
+    m->name = dir ? m->path + strlen(dir) + 1 : m->path;
+    m->size = -1;
+    if (dir && fnv_file(m->path, &m->file_hash, &m->size) != 0)
+        m->size = -1;
+    uint32_t h = 0;
+    if (kernel_dynlib_handle(pid, m->name, &h) == 0)
+        m->mapbase = (uintptr_t)kernel_dynlib_mapbase_addr(pid, h);
+}
+static const struct psml_mod *psml_owner(uint64_t a) {
+    const struct psml_mod *best = 0;
+    for (int i = 0; i < g_npsml; i++)
+        if (g_psml[i].mapbase && a >= g_psml[i].mapbase && a - g_psml[i].mapbase < PSML_SPAN &&
+            (!best || g_psml[i].mapbase > best->mapbase))
+            best = &g_psml[i];
+    return best;
+}
+static void psml_report(pid_t pid, uintptr_t base) {
+    static const char *const dirs[] = {"/system/common/lib", "/system/priv/lib",
+                                       "/mnt/sandbox/pfsmnt/" TITLE_ID "-app0/sce_module"};
+    out("[7] PSSR library (libScePsml*), after the watch:\n");
+    g_npsml = 0;
+    for (unsigned d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+        DIR *dp = opendir(dirs[d]);
+        if (!dp) {
+            out("  %s: not readable\n", dirs[d]);
+            continue;
+        }
+        struct dirent *e;
+        while ((e = readdir(dp)) != NULL)
+            if (strncmp(e->d_name, "libScePsml", 10) == 0)
+                psml_add(pid, dirs[d], e->d_name);
+        closedir(dp);
+    }
+    psml_add(pid, NULL, "libScePsml_mfsr2.sprx"); /* loaded from somewhere not listed above */
+    for (int i = 0; i < g_npsml; i++) {
+        const struct psml_mod *m = &g_psml[i];
+        if (m->size < 0 && !m->mapbase)
+            continue;
+        char at[48] = "not loaded in the game";
+        if (m->mapbase)
+            snprintf(at, sizeof(at), "loaded in the game at %#lx", (unsigned long)m->mapbase);
+        if (m->size >= 0)
+            out("  %s: %ld bytes, file hash %016lx, %s\n", m->path, m->size, (unsigned long)m->file_hash, at);
+        else
+            out("  %s: file not readable here, %s\n", m->path, at);
+    }
+    const uint32_t slots[2] = {VA_PSML_GOT_SIZE, VA_PSML_GOT_WRITE};
+    const char *const what[2] = {"size", "write"};
+    char got[2][128];
+    for (int s = 0; s < 2; s++) {
+        uint64_t t = 0;
+        const int rc = rd(pid, base + slots[s], &t, 8);
+        const struct psml_mod *m = t ? psml_owner(t) : 0;
+        int ok = 0;
+        const uint64_t ch = m ? fnv_mem(pid, t, 256, &ok) : 0;
+        if (rc)
+            snprintf(got[s], sizeof(got[s]), "unreadable");
+        else if (!t || (t >= base && t < base + REG_VA_EBOOT_END))
+            snprintf(got[s], sizeof(got[s]), "not linked (PSSR never ran: base PS5, PSSR off, or the backport)");
+        else if (!m)
+            snprintf(got[s], sizeof(got[s]), "%#lx, in no libScePsml module (a hook? run fwprobe without the payload)",
+                     (unsigned long)t);
+        else
+            snprintf(got[s], sizeof(got[s]), "%s+%#lx, code hash %016lx%s", m->name, (unsigned long)(t - m->mapbase),
+                     (unsigned long)ch, ok ? "" : " (unreadable)");
+        out("  GOT eboot+%#x (%s): %s\n", slots[s], what[s], got[s]);
+    }
+    snprintf(g_psml_summary, sizeof(g_psml_summary), "%s", got[1]);
+    out("  compare two runs, \"Enhance PSSR Image Quality\" on and off: a different module, offset or hash means the "
+        "setting swaps the library (PSSR 2.0); the same ones mean it does not reach this game here\n");
+}
+
 /* ---- attached mode: the game is already running (run after the frame generation payload) ----
  * Reads the launch hook's record (reg_shared, eboot+0xe7c6000) and watches it: how many times the game registered
  * display buffers, what its last registration was, and where ours went. Read-only like the rest. */
@@ -548,6 +683,8 @@ int main(void) {
     }
     if (!proc_alive(pid))
         out("  (the game closed while watching)\n");
+    else
+        psml_report(pid, base);
     {
         const char *n = sym_name(last);
         out("  after %d s: %#lx  %s%s%s (%d change%s)\n", WATCH_S, (unsigned long)last, slot_kind(last, base),
@@ -567,6 +704,7 @@ int main(void) {
                                    "vectors"
                              : up_other ? "switched between the fallback and another one"
                                         : "never set during the watch (stay in the game longer next time)");
+    out("  PSSR library: %s\n", g_psml_summary);
     if (!lazy_arm)
         out("  slot resolved at arm: m2inj arms hook2 with it directly (no fallback is ever used)\n");
     else if (p && p->alloc2_fallback)

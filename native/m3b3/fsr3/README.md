@@ -1,6 +1,6 @@
 # AMD FidelityFX Optical Flow / FSR 3.1 Shaders for PS5 (`ps5vk`)
 
-Adapted from AMD's **FidelityFX SDK** (`GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`, commit `7539ae8b6568ad29ed78a753404351daf3b5cca7`, MIT License, `Kits/FidelityFX/framegeneration/fsr3/include/gpu/{opticalflow,frameinterpolation}`).
+Adapted from AMD's **FidelityFX SDK** (`GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`, commit `7539ae8b6568ad29ed78a753404351daf3b5cca7` = AMD FSR SDK 2.4.0, frame generation 3.1.6, MIT License, `Kits/FidelityFX/framegeneration/fsr3/include/gpu/{opticalflow,frameinterpolation}`).
 
 ## Upstream License (MIT)
 

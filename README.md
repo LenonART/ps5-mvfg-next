@@ -11,6 +11,10 @@
 
 > **[Leer la guía en español](README_ES.md).** El menú integrado también está traducido al español.
 
+> **ps5-mvfg-next** is a fork of ps5-mvfg (GPL-3.0) aimed at the best picture with the lowest response time:
+> FSR 3.1.6 upscaling, MOTION extrapolation, camera Frame Warp and Anti-Lag. Plan: [docs/diseno-proyecto-nuevo.md](docs/diseno-proyecto-nuevo.md).
+> Work in progress: until each phase lands, everything below describes ps5-mvfg as forked.
+
 **ps5-mvfg** adds frame generation to a PS5 game on a jailbroken PS5 or PS5 Pro: **40 → 120 fps** on a 120 Hz screen,
 **30 → 60** on a 60 Hz one. Its own generator, **MOTION**, builds the in-between frames from the game's own motion
 vectors and depth, the same inputs FSR 3 and DLSS frame generation use. AMD's **FSR 3.1** frame interpolation and
@@ -23,7 +27,7 @@ under the GPL-3.0.
 
 | Feature | What you get |
 |---|---|
-| ⚡ **Three generators, switched live** | **MOTION** (the game's motion vectors and depth), **FSR3** (AMD FidelityFX FSR 3.1 optical flow + frame interpolation) and **LSFG** (Lossless Scaling, with your own `Lossless.dll`). |
+| ⚡ **Three generators, switched live** | **MOTION** (the game's motion vectors and depth), **FSR3** (AMD FidelityFX FSR 3.1.6 optical flow + frame interpolation) and **LSFG** (Lossless Scaling, with your own `Lossless.dll`). |
 | ✦ **A clean picture where it counts** | The HUD and menus come from the real frame through exact masks of the game's own UI layer. The character guard keeps the player free of ghosting, and menus, pauses and camera cuts show real frames. |
 | ☰ **An in-game menu** | **L1 + R1 + touchpad.** Presets, modes, sharpening and colour, upscaling and game patches, all while you play. |
 | ▦ **Upscaling under your control** | On a Pro: PSSR at 35 % or the game's own TAA. Output 1440p or 4K, render 1440p / 1080p / 720p changed live, and texture detail that follows the render. |

@@ -1,11 +1,15 @@
 # PS5 MVFG — Guía en español
 
+> **ps5-mvfg-next** es un fork de ps5-mvfg (GPL-3.0) que busca la mejor imagen con el menor tiempo de respuesta:
+> reescalado FSR 3.1.6, extrapolación en MOTION, Frame Warp de cámara y Anti-Lag. Plan: [docs/diseno-proyecto-nuevo.md](docs/diseno-proyecto-nuevo.md).
+> En desarrollo: hasta que cada fase esté terminada, el resto de esta guía describe ps5-mvfg tal como se copió.
+
 **PS5 MVFG** añade generación de cuadros a un juego de PS5 en una consola PS5 o PS5 Pro con jailbreak. Puede generar una salida de **40 → 120 FPS** en pantallas de 120 Hz o **30 → 60 FPS** en pantallas de 60 Hz, según el modo y la configuración compatibles.
 
 El proyecto incluye tres generadores:
 
 - **MOTION:** crea cuadros intermedios usando los vectores de movimiento y la profundidad del propio juego.
-- **FSR3:** interpolación de cuadros AMD FidelityFX FSR 3.1.
+- **FSR3:** interpolación de cuadros AMD FidelityFX FSR 3.1.6 (SDK 2.4.0).
 - **LSFG:** generación de cuadros de Lossless Scaling. Requiere tu propio archivo `Lossless.dll`.
 
 La configuración se controla desde el menú integrado del juego. Después de enviar el ELF a la consola, no se necesita mantener un PC conectado.

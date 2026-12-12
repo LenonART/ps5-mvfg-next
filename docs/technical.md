@@ -7,7 +7,7 @@ front page is the [README](../README.md); building is in [BUILD.md](../BUILD.md)
 
 Frame generation uses the motion-vector generator by default, in SDR and HDR (before v0.5 SDR started on Lossless
 Scaling's LSFG unless `/data/ps5-fg-mvfg` existed). The in-game menu's **Generator** row switches live between
-`MOTION`, `LSFG` (`/data/ps5-fg-lsfg`), `FSR3` (`/data/ps5-fg-fsr3`, AMD FidelityFX FSR 3.1 Optical Flow + Frame
+`MOTION`, `LSFG` (`/data/ps5-fg-lsfg`), `FSR3` (`/data/ps5-fg-fsr3`, AMD FidelityFX FSR 3.1.6 Optical Flow + Frame
 Interpolation — see `docs/fsr3.md`). (`HYBRID`, FSR3's frame with LSFG's HUD pixels, is gone: the exact UI masks keep
 the HUD of every generator; an old `/data/ps5-fg-hybrid` runs as FSR3.)
 
