@@ -1,5 +1,7 @@
 /* fwprobe.c - READ-ONLY firmware probe: what a new row in fw_profiles.h needs to know, measured on the console.
  *
+ * Modified by LenonART, 2026-12-12 (ps5-mvfg-next, see NOTICE.md): section [7], the PSSR library the game loads.
+ *
  * It never writes into the game, never stops it and installs nothing: every access to the game is an mdbg read.
  * The only files it writes are its own, in /data: the logs above (collect_logs.py picks them up) and
  * ps5-fwprobe-history.txt (the allocator address per run, so a second run can tell whether it is stable), and,

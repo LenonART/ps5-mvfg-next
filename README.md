@@ -11,7 +11,7 @@
 
 > **[Leer la guía en español](README_ES.md).** El menú integrado también está traducido al español.
 
-> **ps5-mvfg-next** is a fork of ps5-mvfg (GPL-3.0) aimed at the best picture with the lowest response time:
+> **ps5-mvfg-next** by **LenonART** is a fork of [ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg) (GPL-3.0, credits kept: [NOTICE.md](NOTICE.md)) aimed at the best picture with the lowest response time:
 > FSR 3.1.6 upscaling, MOTION extrapolation, camera Frame Warp and Anti-Lag. Plan: [docs/diseno-proyecto-nuevo.md](docs/diseno-proyecto-nuevo.md).
 > Work in progress: until each phase lands, everything below describes ps5-mvfg as forked.
 

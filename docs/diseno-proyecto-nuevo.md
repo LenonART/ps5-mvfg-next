@@ -1,6 +1,6 @@
 # Diseño del proyecto nuevo: máxima calidad con el menor tiempo de respuesta
 
-**Estado:** borrador de diseño, 2026-12-12. Todavía no hay código.
+**Autor:** LenonART. **Estado:** borrador de diseño, 2026-12-12. Todavía no hay código.
 **Base:** fork de `ps5-mvfg` (GPL-3.0, así que el proyecto nuevo también es GPL-3.0). Nombre provisional: `ps5-mvfg-next`.
 **Juego y hardware:** los mismos que `ps5-mvfg`: `PPSA38500` `01.002.001`, PS5 base y PS5 Pro con jailbreak.
 

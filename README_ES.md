@@ -1,6 +1,6 @@
 # PS5 MVFG — Guía en español
 
-> **ps5-mvfg-next** es un fork de ps5-mvfg (GPL-3.0) que busca la mejor imagen con el menor tiempo de respuesta:
+> **ps5-mvfg-next**, de **LenonART**, es un fork de [ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg) (GPL-3.0, con sus créditos: [NOTICE.md](NOTICE.md)) que busca la mejor imagen con el menor tiempo de respuesta:
 > reescalado FSR 3.1.6, extrapolación en MOTION, Frame Warp de cámara y Anti-Lag. Plan: [docs/diseno-proyecto-nuevo.md](docs/diseno-proyecto-nuevo.md).
 > En desarrollo: hasta que cada fase esté terminada, el resto de esta guía describe ps5-mvfg tal como se copió.
 
