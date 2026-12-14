@@ -1,4 +1,5 @@
 /* fsr3.inc - AMD FidelityFX FSR 3.1 Frame Interpolation + Optical Flow v5 for PS5 (ps5vk).
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): same-frame mode (/data/ps5-fg-sameframe).
  * Adapted from AMD FidelityFX SDK (MIT) to run inline inside the game's DCB alongside mvfg.inc and LSFG.
  * Included by loop_label_inline.inc after mvfg.inc (when G6_FSR3=1).
  *
@@ -853,6 +854,16 @@ static int fsr3_post_res_pass(int res_pass, uint32_t r, uint32_t gens, uint32_t 
     return FSR3_P_FI_RESOLVE_SW;
 }
 
+/* LenonART 2026-12-14, same-frame mode (loop_label_inline.inc g_sf): pass 11 (fi_mv_prep) writes slot seq+1 of its
+ * push constant; the block runs right after frame seq, whose motion is live now, so it is told seq - 1 (slot seq) */
+static void fsr3_mv_dispatch(VkCommandBuffer cmd, int pass, VkDescriptorSet set, fsr3_push pc, uint32_t gx, uint32_t gy,
+                             uint32_t gz, bool barrier)
+{
+    if (g_sf)
+        pc.seq -= 1u;
+    fsr3_dispatch_ex(cmd, pass, set, pc, gx, gy, gz, barrier);
+}
+
 static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
 {
     /* an HDR switch changes how every frame is encoded: the history's frames are the other encoding */
@@ -965,11 +976,11 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
          * The Pro's TAA mode has an early snapshot too (es_fallback_insert, after the upscaler's apply), so FSR3 reads it
          * there as well. Without one for that frame (base PS5, a Pro with PSSR off and no TAA mode, /data/ps5-fg-
          * noearlysnap) pass 11 reads the live images as before. */
-        const bool from_snap = g_fsr3_snap_ok && g_fsr3_set_mv_prep_snap[next_slot] != VK_NULL_HANDLE && es_early(seq) &&
+        const bool from_snap = !g_sf && g_fsr3_snap_ok && g_fsr3_set_mv_prep_snap[next_slot] != VK_NULL_HANDLE && es_early(seq) &&
                                g_fg_slot_seq[next_slot] == seq + 1ull && g_fg_slot_w[next_slot] != 0u &&
                                g_fg_slot_h[next_slot] != 0u;
         const int mv_pass = from_snap ? FSR3_P_MV_PREP_SNAP : FSR3_P_MV_PREP;
-        const VkDescriptorSet mv_set = from_snap ? g_fsr3_set_mv_prep_snap[next_slot] : g_fsr3_set_mv_prep[next_slot];
+        const VkDescriptorSet mv_set = from_snap ? g_fsr3_set_mv_prep_snap[next_slot] : g_fsr3_set_mv_prep[g_sf ? curr_slot : next_slot]; /* same-frame: this frame's motion, its own slot */
         if (from_snap)
         {
             pc.rw = g_fg_slot_w[next_slot];
@@ -996,7 +1007,7 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             pc.dir = gens;
             pc.w = FSR3_MW;
             pc.h = FSR3_MH;
-            fsr3_dispatch_ex(cmd, mv_pass, mv_set, pc, mv_gx, mv_gy, 1u, !run_of);
+            fsr3_mv_dispatch(cmd, mv_pass, mv_set, pc, mv_gx, mv_gy, 1u, !run_of);
             if (run_of)
             {
                 pc.level = 0u;
@@ -1023,7 +1034,7 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             pc.dir = gens;
             pc.w = FSR3_MW;
             pc.h = FSR3_MH;
-            fsr3_dispatch_ex(cmd, mv_pass, mv_set, pc, mv_gx, mv_gy, 1u, !prime_luma);
+            fsr3_mv_dispatch(cmd, mv_pass, mv_set, pc, mv_gx, mv_gy, 1u, !prime_luma);
             if (prime_luma)
             {
                 pc.level = 0u;
@@ -1067,7 +1078,7 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         pc.dir = gens;
         pc.w = FSR3_MW;
         pc.h = FSR3_MH;
-        fsr3_dispatch_ex(cmd, mv_pass, mv_set, pc, mv_gx, mv_gy, 1u, !run_of && !has_hud);
+        fsr3_mv_dispatch(cmd, mv_pass, mv_set, pc, mv_gx, mv_gy, 1u, !run_of && !has_hud);
         if (run_of)
         {
             pc.level = 0u;
@@ -1202,6 +1213,8 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             }
         }
 
+        if (uim && g_sf)
+            mvfg_uimask_pass(cmd, seq); /* same-frame: B's own mask, before the UI motion, the check and the resolves */
         /* UI motion (mvfg.comp PASS 12 on frame seq's vectors, dm[curr_slot]): with the exact masks on, UI that moves
          * with the world (prompts, markers over their objects) is moved, not held - fi_resolve bit 14 */
         if ((pc.flags & 4096u) && g_fg_uimo_on && g_fsr3_set_uimo[curr_slot])
@@ -1223,7 +1236,7 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             fsr3_dispatch_ex(cmd, rp, fsr3_fi_set((uint32_t)r, (uint32_t)curr_slot, g, target & 1u), pc,
                              (FSR3_OW + 7u) / 8u, (FSR3_OH + 7u) / 8u, 1u, g + 1u == gens);
         }
-        if (uim)
+        if (uim && !g_sf)
             mvfg_uimask_pass(cmd, seq); /* last: the game's UI for frame seq+1 is complete by now */
         g_fsr3_gen_blocks++;
         return true;

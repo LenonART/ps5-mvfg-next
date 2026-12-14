@@ -24,7 +24,9 @@
  * second picture the same way, drawn into every shown frame while /data/ps5-fg-stats is on (Game patches: Overlay).
  * Memory: ~22 MiB of CPU-mapped memory from the driver's pool, taken at bring-up (menu_alloc_vma, lsfg_test.cpp) - the
  * module's own direct-memory heap gets no chunks late in the game (2026-11-30: 79 tries, 0 chunks); direct memory at the
- * first opening is only the fallback. */
+ * first opening is only the fallback.
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): the banner says how to open the menu; up to 160 XML
+ * patches. */
 #include "menu_draw.h"
 #define G6_HAS_MENU 1 /* lsfg_test.cpp: give the menu its memory at bring-up */
 
@@ -152,7 +154,7 @@ static bool menu_screen_120(void)
  * is switched on by /data/ps5-fg-xml-<id> and applied at the next launch. The worker reads the list once
  * (menu_read_switches); the pad hook only moves pointers (mx_build_rows, mx_pad). ---- */
 #define MX_LIST "/data/ps5-framegen-logs/ps5-fg-xml-list.txt"
-#define MX_MAX 64
+#define MX_MAX 160 /* LenonART: 64 -> 160 (the built-in pack adds 49) */
 #define MX_FIT 7 /* entries on one screen; more than that: MX_PER a screen and "More patches" */
 #define MX_PER 6
 struct mx_entry
@@ -248,7 +250,7 @@ static ssize_t menu_read_file(const char *path, char *buf, size_t cap)
 /* the payload's list -> g_mx (the worker, once) */
 static void mx_load(void)
 {
-    static char buf[48 * 1024];
+    static char buf[128 * 1024]; /* LenonART: 48 -> 128 KiB, for MX_MAX entries */
     g_mx_n = 0;
     const ssize_t got = menu_read_file(MX_LIST, buf, sizeof(buf));
     const float hw = (float)(MD_W - 2 * MD_L);
@@ -1663,7 +1665,7 @@ static void *menu_thread(void *arg)
         /* the status banner: what to say now */
         {
             static int said_on = 0, ul_was = 0;
-            static uint64_t t_start = 0;
+            static uint64_t t_start = 0, t_on = 0;
             if (!t_start)
             {
                 t_start = tsc();
@@ -1679,6 +1681,15 @@ static void *menu_thread(void *arg)
                 snprintf(l2, sizeof(l2), "%d REALES  %d TOTAL", (int)g_mstat_real, (int)g_mstat_real + (int)g_mstat_gen);
                 menu_note("GENERACIÓN ACTIVA", l2, 10000);
                 said_on = 1;
+                t_on = tsc();
+            }
+            /* LenonART 2026-12-14: then, once, how to open the menu (players took the shortcut for the way to turn
+             * frame generation on: it is already on, the shortcut opens its settings) */
+            if (said_on == 1 && TSC_NS(t_on, tsc()) > 10500000000ull)
+            {
+                if (!g_menu_open)
+                    menu_note("ABRE EL MENÚ", "L1 + R1 + TÁCTIL", 8000); /* both fit the banner (~350 px) */
+                said_on = 2;
             }
             const int ul = menu_ups_state();
             if (ul == 1 && ul_was != 1)

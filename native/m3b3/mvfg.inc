@@ -1,4 +1,5 @@
 /* mvfg.inc - the game MOTION-VECTOR FRAME GENERATION (G6_MVFG=1; 2026-11-28, AI-assisted; MVFG-DESIGN.md phase 3,
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): same-frame mode (/data/ps5-fg-sameframe).
  * HANDOFF item 51). Included by loop_label_inline.inc after mvview.inc (it uses mvview's upscaler hook, its
  * descriptor snapshot mv_snapshot and its two dummy views for the game's motion and depth).
  *
@@ -1529,12 +1530,18 @@ static bool fg_snap(VkCommandBuffer cmd, const uint32_t words[3][8], uint64_t se
     uint32_t w = 0, h = 0;
     if (!fg_render_size(words, &w, &h))
         return false;
-    const uint32_t sl = (uint32_t)((seq + 1u) % 3u);
+    /* same-frame mode (LenonART, loop_label_inline.inc g_sf): the block runs right after frame seq itself, so the live
+     * images hold frame seq's motion + depth: into slot seq, with pass 0 told seq - 1 (as es_record does) */
+    const uint64_t f = g_sf ? seq : seq + 1u;
+    const uint32_t sl = (uint32_t)(f % 3u);
     g_fg_slot_w[sl] = w;
     g_fg_slot_h[sl] = h;
-    g_fg_slot_seq[sl] = seq + 1u;
+    g_fg_slot_seq[sl] = f;
     fg_set_size(pc, w, h);
+    const uint32_t keep = pc.seq;
+    pc.seq = (uint32_t)(f - 1u);
     fg_dispatch(cmd, 0, g_fg_set_snap, pc, w, h);
+    pc.seq = keep;
     fg_bad_count(0, "mvfg");
     return true;
 }
@@ -1628,6 +1635,8 @@ static void mvfg_uimask_pass(VkCommandBuffer cmd, uint64_t seq)
 {
     fg_push pc = {};
     pc.seq = (uint32_t)seq;
+    if (g_sf)
+        pc.seq = (uint32_t)(seq - 1u); /* same-frame: the live UI layer is frame seq's -> its slot (pass 11 writes seq+1) */
     ps5vk_ps5_set_raw_view(g_mv_views[2], g_mv_ui_words);
     fg_dispatch(cmd, 11, g_fg_set_uimask, pc, FG_MW, FG_OH);
     if (g_fg_uim_passes++ == 0)
@@ -1855,7 +1864,7 @@ static void es_install(void)
 static bool es_early(uint64_t seq)
 {
     const uint64_t hit = g_es_last_hit;
-    return g_es_on && g_es_hooked && hit != 0 && hit + 4 >= seq + 1;
+    return !g_sf && g_es_on && g_es_hooked && hit != 0 && hit + 4 >= seq + 1; /* same-frame: no early snapshot */
 }
 /* pass 0 for `frame` alone, for the early block */
 static bool es_record(VkCommandBuffer cmd, uint64_t frame)
@@ -2007,6 +2016,8 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         if (!g_fg_test_nop8)
             fg_dispatch(cmd, 10, g_fg_set_hole[h], pc, pc.rw, pc.rh);
     }
+    if (uim && g_sf)
+        mvfg_uimask_pass(cmd, seq); /* same-frame: B's own mask, before everything that reads it */
     /* pass 7: one invocation on the first resolve's set (its frames A and B) -> tags.tag[3] for both resolves */
     if ((pc.hud_mask & 1u) && !FG_PROF(8))
     {
@@ -2038,7 +2049,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     /* the Guard after the resolves (its scratch is the keys buffer: the resolves have read it, pass 1 clears it again) */
     if (!g_fg_test_noresolve)
         guard_dispatch(cmd, pc, (uint32_t)(count % 3), gens, target, "MOTION", false, 8);
-    if (uim)
+    if (uim && !g_sf)
         mvfg_uimask_pass(cmd, seq); /* last: the game's UI for frame seq+1 is complete by now */
     g_fg_gen_blocks++;
     return true;
@@ -2088,10 +2099,12 @@ static void lsfg_guard_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, 
     const bool sw10 = g_fg_hdr && !lsfg_hdr_hw();
     pc.hud_mask = (g_fg_headfix_on ? FG_GUARD_HEADFIX : 0u) | (sw10 ? 2u : 0u) | (g_fg_hdr ? 2048u : 0u) |
                   (uim && g_fg_uimask_on ? 4096u : 0u);
+    if (uim && g_sf)
+        mvfg_uimask_pass(cmd, seq);
     if (uim)
         mvfg_uimask_check(cmd, seq, g_fg_set_resolve[r][0][target & 1], sw10, g_fg_hdr);
     guard_dispatch(cmd, pc, r, gens, target, "LSFG", true, 9); /* #153's LSFG Guard: mvfg.comp PASS 9 */
-    if (uim)
+    if (uim && !g_sf)
         mvfg_uimask_pass(cmd, seq);
 }
 

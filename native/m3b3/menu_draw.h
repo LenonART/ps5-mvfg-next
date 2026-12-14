@@ -8,8 +8,10 @@
  *                  top byte) for SDR; packed 2:10:10:10 PQ BT.2020 (1.0 = 203 cd/m2) plus an alpha byte a texel for HDR.
  *   md_copy_frame: a whole frame copied into a display buffer (streaming stores), the region's tiles blended with the
  *                  menu on the way (dst = menu + frame * (1 - alpha)); the display buffer itself is never read.
- * The design follows the approved mock-up (a neon panel: magenta -> violet -> cyan border, glowing selection, pills).
- * Text: DejaVu Sans (menu_font.h, gen_menu_font.py; license third_party/dejavu-fonts/LICENSE). */
+ * The design: LenonART's "Obsidian Amber" (ps5-mvfg-next, 2026-12-14; md_render); upstream's was a neon panel.
+ * Text: Lato (third_party/lato-fonts/LICENSE, SIL OFL 1.1) and DejaVu Sans for the symbols (menu_font.h,
+ * gen_menu_font.py; license third_party/dejavu-fonts/LICENSE).
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): the menu's look. */
 #pragma once
 #include <immintrin.h>
 #include <stddef.h>
@@ -34,7 +36,7 @@
 #define MD_TILE_TEXELS 16384u
 #define MD_BUF_TPR 30u /* tiles in a display-buffer row (3840 / 128) */
 #ifndef MD_VERSION
-#define MD_VERSION "V0.10 TEST 1"
+#define MD_VERSION "V1.0"
 #endif
 #ifndef G6_FSR3
 #define G6_FSR3 1 /* PC menu_preview.cpp builds without g6_build_config.h */
@@ -431,7 +433,8 @@ struct md_rgb
 {
     float r, g, b;
 };
-static const md_rgb MD_MAG = {255, 47, 214}, MD_CYAN = {46, 230, 255}, MD_VIOLET = {150, 90, 255};
+/* LenonART 2026-12-14, "Obsidian Amber": the names stay (accent, secondary, edge), the colours are this fork's */
+static const md_rgb MD_MAG = {255, 168, 38}, MD_CYAN = {52, 226, 196}, MD_VIOLET = {255, 78, 42};
 static const md_rgb MD_WHITE = {255, 255, 255};
 
 static inline float md_clip01(float v)
@@ -487,11 +490,11 @@ static inline float md_sd_rrect(float px, float py, float cx, float cy, float hw
     const float ox = md_max(qx, 0.f), oy = md_max(qy, 0.f);
     return md_sqrt(ox * ox + oy * oy) + md_min(md_max(qx, qy), 0.f) - r;
 }
-/* the border gradient: magenta top-left -> violet -> cyan bottom-right */
+/* the edge gradient: ember top-left -> amber -> gold bottom-right */
 static inline md_rgb md_grad(float px, float py)
 {
     const float t = md_clip01(px / (float)g_md_cw * 0.55f + py / (float)g_md_ch * 0.45f);
-    return t < 0.5f ? md_mix(MD_MAG, MD_VIOLET, t / 0.5f) : md_mix(MD_VIOLET, MD_CYAN, (t - 0.5f) / 0.5f);
+    return t < 0.5f ? md_mix(MD_VIOLET, MD_MAG, t / 0.5f) : md_mix(MD_MAG, md_rgb{255, 222, 140}, (t - 0.5f) / 0.5f);
 }
 
 /* ---- the canvas: MD_W x MD_H, premultiplied RGBA, 0..65535 = 0..1 ---- */
@@ -605,7 +608,7 @@ static const char *md_caps(const char *s, char *out, size_t cap)
 enum
 {
     MD_PLAIN,
-    MD_TITLE_GRAD /* white -> pink downwards (the title) */
+    MD_TITLE_GRAD /* white -> amber downwards (the title) */
 };
 static float g_md_text_a = 1.f; /* text opacity (md_stext's shadow) */
 static void md_glyph_blit(uint16_t *cv, const mf_glyph *g, int ox, int oy, md_rgb k, int style)
@@ -617,7 +620,7 @@ static void md_glyph_blit(uint16_t *cv, const mf_glyph *g, int ox, int oy, md_rg
             continue;
         md_rgb kk = k;
         if (style == MD_TITLE_GRAD)
-            kk = md_mix(MD_WHITE, md_rgb{255, 170, 235}, md_clip01(((float)y + 0.5f - (MD_INSET + 50)) / 80.f));
+            kk = md_mix(MD_WHITE, md_rgb{255, 190, 96}, md_clip01(((float)y + 0.5f - (MD_INSET + 50)) / 80.f));
         for (int i = 0; i < g->w; i++)
         {
             const int x = ox + g->xoff + i;
@@ -713,27 +716,40 @@ static void md_capsule(uint16_t *cv, float cx, float cy, float hw, float hh, flo
         }
 }
 
-/* ---- the menu ---- */
+/* ---- the menu ----
+ * LenonART 2026-12-14 (ps5-mvfg-next): the "Obsidian Amber" look, this fork's own. A graphite glass panel with two
+ * corners cut on the diagonal (top right, bottom left), fine scanlines, an ember -> amber -> gold edge and an accent
+ * bar down its left side; Lato for the text (gen_menu_font.py); the selected row a flat amber bar with a marker, the
+ * values square chips (teal when on). Same layout, items, sizes and regions as before: only the drawing changed. */
+#define MD_CUT 64.f /* the cut corners' leg, px */
+/* the panel's signed distance: the rounded rectangle (small radius) with two corners cut away (still convex) */
+static inline float md_sd_panel(float px, float py, float cx, float cy, float hw, float hh)
+{
+    float d = md_sd_rrect(px, py, cx, cy, hw, hh, 12.f);
+    const float x0 = cx - hw, x1 = cx + hw, y0 = cy - hh, y1 = cy + hh;
+    const float k = 0.70710678f;
+    d = md_max(d, ((px - x1) - (py - y0) + MD_CUT) * k); /* top right */
+    d = md_max(d, ((x0 - px) + (py - y1) + MD_CUT) * k); /* bottom left */
+    return d;
+}
 static void md_render(uint16_t *cv, const md_view &v)
 {
-    /* the panel, in one pass from transparent: outer glow, translucent body, top sheen, gradient border */
+    /* the panel, in one pass from transparent: outer glow, translucent body with scanlines, top sheen, edge */
     g_md_cw = MD_W, g_md_ch = MD_H;
     const float cx = MD_W / 2.f, cy = MD_H / 2.f, hw = MD_W / 2.f - MD_INSET, hh = MD_H / 2.f - MD_INSET;
-    const md_rgb BODY0 = {27, 15, 51}, BODY1 = {10, 18, 34};
+    const md_rgb BODY0 = {24, 20, 22}, BODY1 = {11, 10, 13};
     for (int y = 0; y < MD_H; y++)
     {
         const float py = (float)y + 0.5f;
         const md_rgb body = md_mix(BODY0, BODY1, py / MD_H);
-        const float sheen = md_clip01(1.f - (py - MD_INSET) / 220.f) * 0.05f;
-        /* well inside the border (d < -3.5: no glow, no stroke) a row is one colour: worked out once */
+        const float sheen = md_clip01(1.f - (py - MD_INSET) / 260.f) * 0.06f + (((y >> 1) & 1) ? 0.f : 0.018f);
         uint16_t in[4] = {0, 0, 0, 0};
-        md_over(in, body, 0.88f);
+        md_over(in, body, 0.90f);
         md_over(in, MD_WHITE, sheen);
         uint16_t *const row = md_px(cv, 0, y);
-        /* the pixel at x, unless it is well inside the border (d < -3.5): then false and nothing written */
         auto edge = [&](int x) {
             const float px = (float)x + 0.5f;
-            const float d = md_sd_rrect(px, py, cx, cy, hw, hh, MD_RAD);
+            const float d = md_sd_panel(px, py, cx, cy, hw, hh);
             if (d < -3.5f)
                 return false;
             uint16_t *c = row + 4 * x;
@@ -742,19 +758,17 @@ static void md_render(uint16_t *cv, const md_view &v)
                 return true;
             const md_rgb gr = md_grad(px, py);
             if (d > 0.f)
-                md_over(c, gr, 0.55f * md_exp(-d / 11.f));
+                md_over(c, gr, 0.42f * md_exp(-d / 13.f));
             const float inside = md_clip01(0.5f - d);
             if (inside > 0.f)
             {
-                md_over(c, body, inside * 0.88f);
+                md_over(c, body, inside * 0.90f);
                 md_over(c, MD_WHITE, inside * sheen);
             }
             md_over(c, gr, md_clip01(1.f - md_abs(d + 1.5f) / 1.5f));
             return true;
         };
-        /* the panel is convex, so a row's inside is one run: the edge pixels from the left and from the right up to it,
-         * then the run in one colour (V0.9 TEST 10: the distance was worked out for all 1.2 M pixels on every redraw,
-         * about half of the menu's drawing time - the picture is the same) */
+        /* the panel is convex: a row's inside is one run, the edges worked out from both ends up to it */
         int x0 = 0;
         while (x0 < MD_W && edge(x0))
             x0++;
@@ -766,43 +780,53 @@ static void md_render(uint16_t *cv, const md_view &v)
         for (int x = x0; x <= x1; x++)
             memcpy(row + 4 * x, in, 8);
     }
+    /* the accent bar down the left side, and a short one under the cut corner */
+    md_capsule(cv, MD_INSET + 16.f, MD_H / 2.f, 2.5f, MD_H / 2.f - MD_INSET - 120.f, 2.5f, MD_VIOLET, 0.35f, 6.f, 1.f, 0.f,
+               1.f);
+    md_capsule(cv, MD_W - MD_INSET - 150.f, MD_INSET + 14.f, 70.f, 2.f, 2.f, MD_MAG, 0.4f, 5.f, 1.f, 0.f, 1.f);
 
-    /* header: title, subtitle, sparkle */
+    /* header: title with its NEXT tag, subtitle (the page, or the fork and version), sparkle */
     const float L = MD_L;
-    md_text(cv, MF_TITLE, L, MD_INSET + 34, "GEN. CUADROS", MD_WHITE, 3.f, MD_TITLE_GRAD);
+    const float tx_end = md_text(cv, MF_TITLE, L, MD_INSET + 34, "FRAME GEN", MD_WHITE, 2.f, MD_TITLE_GRAD);
+    {
+        const float tw = md_text_w(MF_PILL, "NEXT", 3.f);
+        const float pcx = tx_end + 22.f + (tw + 30.f) / 2.f, pcy = MD_INSET + 92.f;
+        md_capsule(cv, pcx, pcy, (tw + 30.f) / 2.f, 22.f, 5.f, MD_MAG, 0.3f, 6.f, 1.f, 0.f, 1.f);
+        md_text(cv, MF_PILL, pcx - tw / 2.f, pcy - 19.f, "NEXT", md_rgb{28, 18, 10}, 3.f);
+    }
     md_text(cv, MF_SUB, L + 2, MD_INSET + 136,
             v.page == 4   ? "ESCALADO"
             : v.page == 3 ? "TUS PARCHES XML"
             : v.page == 2 ? "PARCHES DEL JUEGO"
             : v.page == 1 ? "AJUSTES"
-                          : "PS5-MVFG  ·  " MD_VERSION,
-            MD_MAG, 7.f);
-    const int sx = MD_W - MD_INSET - 150, sy = MD_INSET + 26;
-    md_image(cv, g_mf_glow, sx, sy, MD_MAG, 0.9f);
-    md_text(cv, MF_SPARK, (float)sx, (float)sy, "✦", md_rgb{255, 120, 230}, 0.f);
+                          : "FORK DE LENONART  ·  " MD_VERSION,
+            MD_MAG, 6.f);
+    const int sx = MD_W - MD_INSET - 196, sy = MD_INSET + 40;
+    md_image(cv, g_mf_glow, sx, sy, MD_VIOLET, 0.8f);
+    md_text(cv, MF_SPARK, (float)sx, (float)sy, "✦", md_rgb{255, 196, 110}, 0.f);
 
     /* status chips: real fps, generated fps, the output format */
     {
         const float y = MD_INSET + 196;
         char s[32];
         float x = L;
-        md_dot(cv, x + 8, y + 15, MD_CYAN, 7);
+        md_capsule(cv, x + 8, y + 15, 6.f, 6.f, 1.5f, MD_CYAN, 0.4f, 4.f, 1.f, 0.f, 1.f);
         if (v.real_fps >= 0)
             snprintf(s, sizeof(s), "%d REALES", v.real_fps);
         else
             snprintf(s, sizeof(s), "-- REALES");
-        x = md_text(cv, MF_STAT, x + 26, y, s, md_rgb{200, 230, 245}, 2.f) + 44.f;
-        md_dot(cv, x + 8, y + 15, MD_MAG, 7);
+        x = md_text(cv, MF_STAT, x + 26, y, s, md_rgb{196, 240, 230}, 2.f) + 44.f;
+        md_capsule(cv, x + 8, y + 15, 6.f, 6.f, 1.5f, MD_MAG, 0.4f, 4.f, 1.f, 0.f, 1.f);
         if (v.gen_fps >= 0)
             snprintf(s, sizeof(s), "%d GEN", v.gen_fps);
         else
             snprintf(s, sizeof(s), "-- GEN");
-        x = md_text(cv, MF_STAT, x + 26, y, s, md_rgb{245, 205, 235}, 2.f) + 56.f;
-        md_text(cv, MF_STAT, x, y, v.hdr ? "HDR 10-BIT" : "SDR 8-BIT", md_rgb{150, 158, 190}, 2.f);
+        x = md_text(cv, MF_STAT, x + 26, y, s, md_rgb{255, 222, 170}, 2.f) + 56.f;
+        md_text(cv, MF_STAT, x, y, v.hdr ? "HDR 10-BIT" : "SDR 8-BIT", md_rgb{150, 146, 150}, 2.f);
     }
-    md_hline(cv, MD_INSET + 252, 1.2f, L - 10, MD_W - L + 10, MD_WHITE, 0.7f, true);
+    md_hline(cv, MD_INSET + 252, 1.2f, L - 10, MD_W - L + 10, MD_WHITE, 0.8f, true);
 
-    /* the rows (eight fit at 80 px a row, seven at 90, six at the mock-up's 98) */
+    /* the rows (eight fit at 80 px a row, seven at 90, six at 98) */
     int count = 0;
     const md_item *items = md_page_items(v.page, &count);
     if (count > MD_MAX_ITEMS)
@@ -813,18 +837,18 @@ static void md_render(uint16_t *cv, const md_view &v)
         const md_item &it = items[i];
         const float ry = MD_Y0 + (float)i * row_h, rc = ry + row_h / 2.f;
         const bool sel = i == v.sel;
-        if (sel) /* a glowing magenta capsule */
+        if (sel) /* a flat amber bar, its marker on the left */
         {
-            const float chw = MD_W / 2.f - MD_INSET - 22, chh = row_h / 2.f - 8, cr = (row_h - 16) / 2.f;
-            md_capsule(cv, MD_W / 2.f, rc, chw, chh, cr, MD_MAG, 0.45f, 8.f, 0.f, 0.f, 1.f);
-            md_capsule(cv, MD_W / 2.f, rc, chw, chh, cr, MD_MAG, 0.f, 1.f, 0.16f, 1.f, 1.f);
+            const float chw = MD_W / 2.f - MD_INSET - 30, chh = row_h / 2.f - 7;
+            md_capsule(cv, MD_W / 2.f + 4.f, rc, chw, chh, 7.f, MD_MAG, 0.f, 1.f, 0.13f, 0.55f, 1.f);
+            md_capsule(cv, MD_INSET + 38.f, rc, 3.f, chh - 8.f, 3.f, MD_MAG, 0.6f, 6.f, 1.f, 0.f, 1.f);
         }
         else if (i < count - 1) /* separators */
-            md_hline(cv, ry + row_h, 0.8f, L, MD_W - L, MD_WHITE, 0.07f, false);
-        const md_rgb ic = sel ? MD_MAG : (i % 2 == 0 ? md_rgb{120, 200, 255} : md_rgb{200, 140, 255});
+            md_hline(cv, ry + row_h, 0.8f, L, MD_W - L, MD_WHITE, 0.06f, false);
+        const md_rgb ic = sel ? MD_MAG : (i % 2 == 0 ? md_rgb{90, 220, 196} : md_rgb{255, 140, 92});
         md_text(cv, MF_ICON, L + 4, rc - 30, it.icon, ic, 0.f);
         const int lf = sel ? MF_ROWB : MF_ROW;
-        const md_rgb lc = it.greyed ? md_rgb{120, 126, 150} : sel ? MD_WHITE : md_rgb{226, 230, 242};
+        const md_rgb lc = it.greyed ? md_rgb{116, 112, 118} : sel ? MD_WHITE : md_rgb{230, 226, 222};
         const float rx_end = MD_W - L + 6, lx = L + 82;
         char cut[128], caps[128];
         const char *const label = md_caps(it.label, caps, sizeof(caps));
@@ -834,7 +858,7 @@ static void md_render(uint16_t *cv, const md_view &v)
             md_text(cv, lf, lx, rc - 26, md_fit(lf, label, rx_end - (chev ? 48.f : 0.f) - lx, cut, sizeof(cut)), lc,
                     0.f);
             if (chev)
-                md_text(cv, MF_CHEV, rx_end - 28, rc - 34, "›", md_rgb{220, 226, 240}, 0.f);
+                md_text(cv, MF_CHEV, rx_end - 28, rc - 34, "›", sel ? MD_MAG : md_rgb{200, 192, 186}, 0.f);
             continue;
         }
         int vi = v.vals[i];
@@ -843,34 +867,34 @@ static void md_render(uint16_t *cv, const md_view &v)
             vi = 0;
         const char *s = it.vals[vi] ? it.vals[vi] : "";
         const bool on = !shown_only && !it.greyed && strcmp(s, "NO") != 0 && strcmp(s, "NATIVO") != 0 &&
-                        strcmp(s, "NO DISP.") != 0 && strcmp(s, "SIN FG") != 0 && strcmp(s, "OFF") != 0 && strcmp(s, "UNAVAILABLE") != 0;
-        const md_rgb col = on ? MD_CYAN : md_rgb{138, 144, 168};
+                        strcmp(s, "NO DISP.") != 0 && strcmp(s, "SIN FG") != 0 && strcmp(s, "OFF") != 0 &&
+                        strcmp(s, "UNAVAILABLE") != 0;
+        const md_rgb col = on ? MD_CYAN : md_rgb{132, 128, 134};
         const float tw = md_text_w(MF_PILL, s, 2.f);
-        float pw = (float)(int)(tw + 70.f + (sel ? 36.f : 0.f));
+        float pw = (float)(int)(tw + 64.f + (sel ? 34.f : 0.f));
         if (pw < 150.f)
             pw = 150.f;
         const float pcx = rx_end - pw / 2.f;
         md_text(cv, lf, lx, rc - 26, md_fit(lf, label, rx_end - pw - 20.f - lx, cut, sizeof(cut)), lc, 0.f);
-        md_capsule(cv, pcx, rc, pw / 2.f, 30.f, 30.f, col, on ? 0.35f : 0.f, 7.f, on ? 0.14f : 0.06f, 1.f, 1.f);
+        md_capsule(cv, pcx, rc, pw / 2.f, 27.f, 6.f, col, on ? 0.3f : 0.f, 6.f, on ? 0.16f : 0.05f, 1.f, 1.f);
         float tx;
-        if (sel) /* the knob */
+        if (sel) /* the knob: a small amber square */
         {
-            md_capsule(cv, pcx, rc, pw / 2.f, 30.f, 30.f, MD_MAG, 0.f, 1.f, 0.22f, 0.f, 1.f);
-            md_dot(cv, pcx - pw / 2.f + 30.f, rc, MD_MAG, 13.f);
-            tx = pcx - pw / 2.f + 56.f;
+            md_capsule(cv, pcx - pw / 2.f + 28.f, rc, 8.f, 8.f, 2.f, MD_MAG, 0.5f, 5.f, 1.f, 0.f, 1.f);
+            tx = pcx - pw / 2.f + 52.f;
         }
         else
             tx = pcx - tw / 2.f;
-        md_text(cv, MF_PILL, tx, rc - 19, s, on ? md_rgb{235, 252, 255} : col, 2.f);
+        md_text(cv, MF_PILL, tx, rc - 19, s, on ? md_rgb{220, 255, 246} : col, 2.f);
     }
 
-    /* help (up to two lines), footer: credit with the X logo, what Circle does */
+    /* help (up to two lines), footer: the original author's credit with the X logo, what Circle does */
     {
         const char *h = (v.sel >= 0 && v.sel < count && items[v.sel].help) ? items[v.sel].help : "";
         float y = MD_Y0 + (float)count * row_h + 26.f;
         for (int line = 0; line < 2 && *h; line++, y += 36.f)
         {
-            md_text(cv, MF_HELP, L, y, h, md_rgb{154, 163, 192}, 0.f);
+            md_text(cv, MF_HELP, L, y, h, md_rgb{168, 162, 160}, 0.f);
             while (*h && *h != '\n')
                 h++;
             if (*h == '\n')
@@ -878,15 +902,15 @@ static void md_render(uint16_t *cv, const md_view &v)
         }
     }
     const float yf = MD_H - MD_INSET - 62;
-    const md_rgb FOOT = {125, 132, 163};
-    const float xl = L + md_text_w(MF_FOOT, "MENÚ DE", 4.f) + 18.f;
-    md_text(cv, MF_FOOT, L, yf, "MENÚ DE", FOOT, 4.f);
-    md_image(cv, g_mf_xlogo, (int)(xl + 0.5f), (int)yf + 3, md_rgb{200, 206, 225}, 1.f);
-    md_text(cv, MF_FOOT, xl + MF_XLOGO_BOX + 14, yf, "@SWORD_PDF", md_rgb{190, 196, 220}, 3.f);
+    const md_rgb FOOT = {138, 130, 128};
+    const float xl = L + md_text_w(MF_FOOT, "ORIGINAL", 4.f) + 18.f;
+    md_text(cv, MF_FOOT, L, yf, "ORIGINAL", FOOT, 4.f);
+    md_image(cv, g_mf_xlogo, (int)(xl + 0.5f), (int)yf + 3, md_rgb{210, 202, 196}, 1.f);
+    md_text(cv, MF_FOOT, xl + MF_XLOGO_BOX + 14, yf, "@SWORD_PDF", md_rgb{200, 192, 188}, 3.f);
     const char *hint = v.page ? "○  VOLVER" : "○  CERRAR";
     const float hw_ = md_text_w(MF_FOOT, hint, 2.f) + 36.f;
-    md_capsule(cv, MD_W - L - hw_ / 2.f + 6.f, yf + 14.f, hw_ / 2.f, 22.f, 22.f, FOOT, 0.f, 1.f, 0.f, 0.8f, 0.8f);
-    md_text(cv, MF_FOOT, MD_W - L - hw_ + 24.f, yf, hint, md_rgb{160, 168, 196}, 2.f);
+    md_capsule(cv, MD_W - L - hw_ / 2.f + 6.f, yf + 14.f, hw_ / 2.f, 22.f, 5.f, FOOT, 0.f, 1.f, 0.f, 0.8f, 0.8f);
+    md_text(cv, MF_FOOT, MD_W - L - hw_ + 24.f, yf, hint, md_rgb{176, 168, 164}, 2.f);
 }
 
 /* ---- the stats overlay (top left): small text only - real and total fps, CPU temperature and use, GPU temperature
@@ -946,7 +970,7 @@ static void md_render_stats(uint16_t *cv, const md_stats_view &v)
     const auto bx = [&](const char *s) { return v.right ? (float)MS_W - x0 - 2.f - md_text_w(MF_STAT, s, 1.f) : x0; };
     if (v.note1 && v.note1[0]) /* the status banner: pink like the menu's title line, its second line in the label grey */
     {
-        md_stext(cv, bx(v.note1), y, v.note1, md_rgb{255, 120, 230});
+        md_stext(cv, bx(v.note1), y, v.note1, md_rgb{255, 180, 80});
         y += line;
         if (v.note2 && v.note2[0])
         {

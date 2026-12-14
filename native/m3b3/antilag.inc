@@ -1,4 +1,5 @@
 /* antilag.inc - Anti-Lag 2 / Reflex-style zero-jitter analytical pre-input pacer (v3).
+ * Modified by LenonART, 2026-12-12 (ps5-mvfg-next, see NOTICE.md): base margin 3.0 -> 2.0 ms.
  * Included by loop_label_inline.inc before latprobe.inc and menu.inc; toggled live via /data/ps5-fg-antilag.
  *
  * Calibrated from live PPSA38500 traces (Base PS5 30->60, GPU-bound & limiter-bound):
@@ -38,7 +39,9 @@ static volatile bool g_al_slept_frame = false;
 static volatile bool g_al_gpu_bound_sleep = false;
 
 /* tuning constants */
-static const uint64_t AL_BASE_MARGIN_NS = 3000000ull; /* 3.0 ms safety lead before GPU finish / deadline */
+/* LenonART 2026-12-12: 3.0 -> 2.0 ms (6 bubbles in 9289 sleeps measured on a base PS5; the adaptive extra margin
+ * still adds up to 6 ms where bubbles show) */
+static const uint64_t AL_BASE_MARGIN_NS = 2000000ull; /* 2.0 ms safety lead before GPU finish / deadline */
 static const uint64_t AL_MAX_SLEEP_NS = 18000000ull;  /* hard ceiling: never sleep > 18 ms in one frame */
 static const uint64_t AL_MIN_REMAIN_NS = 15000000ull; /* always leave >= 15 ms of frame period for Sim(N+1) */
 static const uint64_t AL_DEBOUNCE_NS = 5000000ull;    /* ignore duplicate pad reads within 5 ms */

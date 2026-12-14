@@ -66,7 +66,7 @@ has the same layout and import tables as the one built with LLVM 18, and runs on
 
 ```bash
 bash toolchain/setup.sh                      # downloads the two payload SDKs, makes the AGC link stubs, builds ps5-native-tool
-PS5SX2=/path/to/PS5SX2 bash toolchain/build-all.sh   # module + native/one/ps5-fg-tester.elf
+PS5SX2=/path/to/PS5SX2 bash toolchain/build-all.sh   # module + native/one/ps5-fg-tester.elf (+ framegen-next-by-LenonART.elf, the same file)
 ```
 
 `PS5SX2` is a checkout of the PS5SX2 repository (its `ps5/proto/native/tooling`, `ehframe.ld` and Vulkan headers are

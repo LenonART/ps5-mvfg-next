@@ -2,7 +2,7 @@
 
 > **ps5-mvfg-next**, de **LenonART**, es un fork de [ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg) (GPL-3.0, con sus créditos: [NOTICE.md](NOTICE.md)) que busca la mejor imagen con el menor tiempo de respuesta:
 > reescalado FSR 3.1.6, extrapolación en MOTION, Frame Warp de cámara y Anti-Lag. Plan: [docs/diseno-proyecto-nuevo.md](docs/diseno-proyecto-nuevo.md).
-> En desarrollo: hasta que cada fase esté terminada, el resto de esta guía describe ps5-mvfg tal como se copió.
+> Los cambios del fork están en la [portada](README.md#qué-cambia-en-este-fork); el resto de esta guía describe ps5-mvfg tal como lo creó Sword.
 
 **PS5 MVFG** añade generación de cuadros a un juego de PS5 en una consola PS5 o PS5 Pro con jailbreak. Puede generar una salida de **40 → 120 FPS** en pantallas de 120 Hz o **30 → 60 FPS** en pantallas de 60 Hz, según el modo y la configuración compatibles.
 
@@ -42,7 +42,7 @@ Los perfiles integrados son **AUTO**, **CALIDAD** y **RENDIMIENTO**. También pu
 
 ## Instalación
 
-1. Descarga el archivo ELF de la [última versión publicada](https://github.com/Swordpdf/ps5-mvfg/releases/latest) y revisa las notas para saber cuál debes enviar.
+1. Descarga el archivo ELF de la sección [Releases](../../releases/latest) de este fork (la versión original de Sword está en [ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg/releases/latest)) y revisa las notas para saber cuál debes enviar.
 2. Cierra el juego y envía el `.elf` a la consola por el puerto `9021`.
 3. Inicia el juego y carga tu partida. La generación de cuadros se activa al entrar al mundo.
 4. Abre el menú con **L1 + R1 + panel táctil**. Una instalación nueva comienza con el perfil **AUTO**.

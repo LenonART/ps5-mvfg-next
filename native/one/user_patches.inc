@@ -1,6 +1,7 @@
 /* user_patches.inc (included by patches.inc) - the players' own patches, in the PS Patch System's XML format
  * (xml_patches.h), applied by this payload at launch together with the built-in ones, so the PS Patch System is not
  * needed for them either.
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): the built-in patch pack (bundled_xml.h), listed first.
  *   Where:   /data/user/patches/xml_prospero/PPSA38500.xml (the PS Patch System's own file, so patches people already
  *            have show up) and every *.xml in /data/ps5-fg-patches/.
  *   Menu:    this payload lists every entry it found in /data/ps5-framegen-logs/ps5-fg-xml-list.txt; the in-game menu's
@@ -18,6 +19,7 @@
 #include <dirent.h>
 
 #include "xml_patches.h"
+#include "bundled_xml.h" /* LenonART: the patch pack built in (patches/make_bundled.py) */
 
 #define UP_APPVER "01.002.001" /* the build every address here is for (game_patches.h, fingerprint.h) */
 /* the paths: overridable for the host test (tests/user_patches_test.c) */
@@ -35,7 +37,7 @@
 #endif
 #define UP_MAX_FILES 16
 #define UP_MAX_BYTES (1u << 20) /* one file */
-#define UP_MAX 64               /* entries kept */
+#define UP_MAX 160              /* entries kept (LenonART: 64 -> 160, the built-in pack has 49) */
 #define UP_MAX_RANGES 512       /* lines of the player's entries written at one launch */
 
 enum { UP_NA, UP_OFF, UP_WANT, UP_APPLIED, UP_ALREADY, UP_SKIPPED };
@@ -166,6 +168,7 @@ static int up_res_entry(const char *b, const struct xp_entry *e) {
     return 0;
 }
 
+static void up_load_buf(char *b, size_t got, const char *shown);
 static void up_load_file(const char *path, const char *shown) {
     if (up_nfiles >= UP_MAX_FILES) {
         out("your patches: more than %d files, %s not read\n", UP_MAX_FILES, shown);
@@ -195,6 +198,26 @@ static void up_load_file(const char *path, const char *shown) {
         return;
     }
     b[got] = 0;
+    up_load_buf(b, got, shown);
+}
+/* LenonART 2026-12-14: the pack built into the payload (bundled_xml.h), listed first: the menu shows it with no file
+ * to copy; its entries go through every check below like a player's own, and all start switched off */
+__attribute__((unused)) static void up_load_bundled(void) {
+    char *b = (char *)malloc(sizeof(UP_BUNDLED_XML));
+    if (!b) {
+        out("your patches: no memory for the built-in pack\n");
+        return;
+    }
+    memcpy(b, UP_BUNDLED_XML, sizeof(UP_BUNDLED_XML));
+    up_load_buf(b, sizeof(UP_BUNDLED_XML) - 1, "integrado (pack LenonART)");
+}
+/* one file's text (malloc'd, NUL-terminated, kept while its entries are listed): its entries for this game */
+static void up_load_buf(char *b, size_t got, const char *shown) {
+    if (up_nfiles >= UP_MAX_FILES) {
+        out("your patches: more than %d files, %s not read\n", UP_MAX_FILES, shown);
+        free(b);
+        return;
+    }
     const int t = xp_title_ok(b, got, TITLE_ID);
     if (t == 0) {
         out("your patches: %s is for other games (no " TITLE_ID " in its TitleID list) - skipped\n", shown);
@@ -254,6 +277,9 @@ static void up_load(void) {
     for (int f = 0; f < up_nfiles; f++)
         free(up_files[f].buf);
     up_nfiles = up_n = up_want = 0;
+#ifndef UP_NO_BUNDLED /* the host test of the players' files leaves the pack out (tests/bundled_xml_test.c checks it) */
+    up_load_bundled();
+#endif
     up_load_file(UP_PSP_XML, "xml_prospero/" TITLE_ID ".xml");
     static char names[UP_MAX_FILES][64];
     int nn = 0;

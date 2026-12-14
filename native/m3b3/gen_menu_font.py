@@ -14,6 +14,10 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 FONTS = sys.argv[1] if len(sys.argv) > 1 else '/usr/share/fonts/truetype/dejavu'
 REG, BOLD = os.path.join(FONTS, 'DejaVuSans.ttf'), os.path.join(FONTS, 'DejaVuSans-Bold.ttf')
+# LenonART 2026-12-14 (ps5-mvfg-next, "Obsidian Amber" look): the text in Lato (Lukasz Dziedzic, SIL OFL 1.1, see
+# third_party/lato-fonts/LICENSE); the icons, chevron and sparkle stay DejaVu (Lato has none of those symbols)
+LATO = sys.argv[2] if len(sys.argv) > 2 else '/usr/share/fonts/truetype/lato'
+LT = lambda w: os.path.join(LATO, f'Lato-{w}.ttf')
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'menu_font.h')
 
 SPANISH = 'áéíóúüñÁÉÍÓÚÜÑ¿¡'
@@ -24,17 +28,17 @@ ICONS = ('⚡✦▣☰✂◉☀≋✕'  # the main page's icons
          '⇥⊗★✚')                                       # skip intro, close fix, preset, save preset
 # (enum name, ttf, px, characters) - the order is the MF_* enum in the header
 FACES = [
-    ('MF_TITLE', BOLD, 86, CAPS),
-    ('MF_SUB', BOLD, 30, CAPS + '-.·&'),
-    ('MF_STAT', BOLD, 26, CAPS + '-./°%'),
-    ('MF_ROW', REG, 42, ASCII + '’'),
-    ('MF_ROWB', BOLD, 42, ASCII + '’'),
-    ('MF_PILL', BOLD, 30, CAPS + '%×-.°→'),
+    ('MF_TITLE', LT('Black'), 86, CAPS),
+    ('MF_SUB', LT('Heavy'), 30, CAPS + '-.·&'),
+    ('MF_STAT', LT('Bold'), 26, CAPS + '-./°%+:'),  # + and : for the banner's menu hint (LenonART)
+    ('MF_ROW', LT('Medium'), 42, ASCII + '’'),
+    ('MF_ROWB', LT('Black'), 42, ASCII + '’'),
+    ('MF_PILL', LT('Black'), 30, CAPS + '%×-.°→'),
     ('MF_ICON', REG, 46, ICONS),
     ('MF_CHEV', BOLD, 56, '›'),
     ('MF_SPARK', REG, 92, '✦'),
-    ('MF_HELP', REG, 27, ASCII + '’×·→'),
-    ('MF_FOOT', BOLD, 24, CAPS + '+@_-.○'),
+    ('MF_HELP', LT('Regular'), 28, ASCII + '’×·→'),
+    ('MF_FOOT', LT('Heavy'), 24, CAPS + '+@_-.○·'),
 ]
 
 glyphs, bits = [], bytearray()

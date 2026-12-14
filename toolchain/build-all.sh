@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build the in-game module (40->120, motion-vector frame generation) and the one-file tester payload with the local
-# toolchain (toolchain/setup.sh first; PS5SX2=<checkout> in the environment). Output: native/one/ps5-fg-tester.elf.
+# toolchain (toolchain/setup.sh first; PS5SX2=<checkout> in the environment). Output: native/one/ps5-fg-tester.elf, copied as native/one/framegen-next-by-LenonART.elf (the fork's release name).
+# Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): the release-name copy.
 set -euo pipefail
 TC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; REPO="$TC/.."; M3="$REPO/native/m3b3"
 (
@@ -17,3 +18,6 @@ TC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; REPO="$TC/.."; M3="$REPO/nat
 )
 # the loader payload: the newer payload SDK (toolchain/ps5-payload-sdk), picked by native/one/build.sh itself
 VARIANT=120 TESTER=1 bash "$REPO/native/one/build.sh" | tail -1
+# LenonART 2026-12-14 (ps5-mvfg-next): the fork's release name, the same payload
+cp "$REPO/native/one/ps5-fg-tester.elf" "$REPO/native/one/framegen-next-by-LenonART.elf"
+echo "framegen-next-by-LenonART.elf (the same payload, the fork's release name)"

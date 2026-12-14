@@ -1,4 +1,6 @@
 /* ps5fg.c - the one payload (2026-11-29, AI-assisted; HANDOFF item 54): m2inj + wait for the world + m3b3c.
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): the notices in Spanish; "Frame Gen NEXT by LenonART" and
+ * the menu's buttons in the loading notice.
  *
  * Owner flow: close the game, send ps5-fg.elf, launch the game, play. Frame generation comes on by itself once the game
  * draws its world (~5 s of it), the same moment the two-payload flow used ("in scene, send the module").
@@ -678,13 +680,13 @@ int main(void) {
         if (!(fw & 0xffff0000u)) {
             out("The firmware version could not be read (%#x), so nothing was written into the game. Please report it "
                 "with this file.\nps5-fg: done\n", fw);
-            snprintf(msg, sizeof(msg), "Frame generation: the firmware version could not be read.\nNothing was changed.");
+            snprintf(msg, sizeof(msg), "Frame Gen NEXT: no se pudo leer la versión del firmware.\nNo se cambió nada.");
         } else {
             out("This build refuses untested firmware (%#x has no row in fw_profiles.h). Nothing was written into the "
                 "game. To help add it, run fwprobe.elf twice and post both /data/ps5-fwprobe-*.txt files (README, \"To "
                 "add one\").\nps5-fg: done\n", fw);
-            snprintf(msg, sizeof(msg), "Frame generation: firmware %x.%02x is not supported by this build.\nNothing was "
-                     "changed.", (fw >> 24) & 0xff, (fw >> 16) & 0xff);
+            snprintf(msg, sizeof(msg), "Frame Gen NEXT: el firmware %x.%02x no es compatible con esta versión.\nNo se "
+                     "cambió nada.", (fw >> 24) & 0xff, (fw >> 16) & 0xff);
         }
         notify(msg);
         return 1;
@@ -743,7 +745,7 @@ int main(void) {
             out("a debugger payload is running (port %d taken, ps5debug): frame generation loads %d s after the world, so "
                 "a tool that writes into the game when the world appears has finished first (/data/ps5-fg-nodbgwait: "
                 "load at once)\n", DBG_PORT, DBG_WAIT_S);
-            step("Frame generation loads in 25 seconds\n(a debugger payload is running). Keep playing.");
+            step("Frame Gen NEXT se carga en 25 segundos\n(hay un payload de depuración activo). Sigue jugando.");
             for (int i = 0; i < DBG_WAIT_S * 40; i++) {
                 sleep_ms(25);
                 poll_alloc_log(pid, base);
@@ -760,7 +762,7 @@ int main(void) {
         }
     }
     watch_registrations(pid, base, "before the module load");
-    step("Frame generation is loading.\nIt takes up to a minute. Keep playing, do not close the game.");
+    step("Frame Gen NEXT by LenonART se está cargando.\nTarda hasta un minuto: sigue jugando, no cierres el juego.\nMenú: L1 + R1 + panel táctil.");
     const int r = m3b3c_main();
     watch_registrations(pid, base, "during the module load");
     /* the loader's verdict, in words (its own lines above are marked "module:") */
@@ -776,7 +778,7 @@ int main(void) {
     else if (r != 0)
         out("The module was not started (see the module: lines above): frame generation is not running.\n");
     if (r != 0 && r != 5)
-        step("Frame generation did not start.\nClose the game and try again; the log in /data/ps5-framegen-logs says why.");
+        step("La generación de cuadros no se inició.\nCierra el juego y vuelve a intentarlo; el motivo está en /data/ps5-framegen-logs.");
 #if !ONE_60 /* the 30->60 module has no overlay */
     if (r == 0 || r == 5)
         sensors_start(pid);

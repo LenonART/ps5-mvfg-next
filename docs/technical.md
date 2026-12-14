@@ -1,7 +1,7 @@
 # Technical notes
 
 How ps5-mvfg works inside, what is tied to the game and to the firmware, and the switches behind every menu row. The
-front page is the [README](../README.md); building is in [BUILD.md](../BUILD.md).
+front page is the [README](../README.md) (the original English one: [README_EN.md](../README_EN.md)); building is in [BUILD.md](../BUILD.md).
 
 ## The picture
 

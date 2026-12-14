@@ -58,6 +58,7 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
 }
 
 #define UP_HOST_TEST 1
+#define UP_NO_BUNDLED 1 /* LenonART: the built-in pack has its own test (bundled_xml_test.c) */
 static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300], g_allow_res[300];
 #define UP_ALLOW_WEATHER g_allow
 #define UP_ALLOW_RES g_allow_res

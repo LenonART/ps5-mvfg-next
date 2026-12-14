@@ -1,4 +1,6 @@
 /* lsfg_test.cpp - M3c step 1: stand up the full LSFG backend inside the game (device + VMA + Lossless.dll shaders +
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): same-frame mode (/data/ps5-fg-sameframe).
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): same-frame's GPU copy switch (/data/ps5-fg-sf-cpucopy).
  * Backend::Create). Uses the VKLoader function pointers (the driver's vk* are dynamic via vk_icdGetInstanceProcAddr).
  * Writes /data/ps5-framegen-logs/ps5-lsfg-ok.txt on success. frame_format R8G8B8A8 (the game's buffers are 32bpp, see M2a); 3840x2160.
  */
@@ -2321,6 +2323,24 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
              g_orig_submitdcb ? "installed" : "NOT installed (the slot does not match our import)",
              (unsigned long long)SUBMITDCB_GOT_ADDR, (unsigned long long)g_submitdcb_slot_value,
              (unsigned long long)(uintptr_t)&sceAgcDriverSubmitDcb);
+#if G6_MVFG
+        /* same-frame mode (loop_label_inline.inc g_sf): read once, here; it needs the command buffer ring */
+        {
+            struct stat sst;
+            g_sf = stat("/data/ps5-fg-sameframe", &sst) == 0 && g_cmd_ring_ok;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "same-frame: %s (/data/ps5-fg-sameframe %s, command buffer ring %s)\n",
+                 g_sf ? "ON - each frame's block runs right after that frame" : "off - each block after the next frame",
+                 stat("/data/ps5-fg-sameframe", &sst) == 0 ? "there" : "absent", g_cmd_ring_ok ? "ok" : "missing");
+            /* LenonART 2026-12-14b: the block copies the frame itself (the DMA), unless /data/ps5-fg-sf-cpucopy */
+            g_sf_gpucopy = g_sf && g_sf_fence && stat("/data/ps5-fg-sf-cpucopy", &sst) != 0;
+            if (g_sf)
+                flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                     "same-frame: frame copy %s\n",
+                     g_sf_gpucopy ? "by the GPU, inside each block (DMA; /data/ps5-fg-sf-cpucopy for the CPU copy)"
+                                  : "by the CPU, the GPU waits for it (/data/ps5-fg-sf-cpucopy there)");
+        }
+#endif
         g_loop_ready = true;
     }
     write_counters("armed");

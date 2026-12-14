@@ -1,4 +1,5 @@
 /* settings.inc (included by ps5fg.c) - every switch in one readable file, /data/ps5-fg/settings.txt.
+ * Modified by LenonART, 2026-12-14 (ps5-mvfg-next, see NOTICE.md): the rows for sameframe, sf-cpucopy, copy1, evenpace, nodrain.
  *
  * A switch is still an entry /data/ps5-fg-<name> (on while it exists): about 20 source files read them, here and in
  * the module inside the game, and the in-game menu writes them. None of that changes. This file only keeps one text
@@ -140,7 +141,12 @@ static const struct {
     {ST_G_DIAG, "nofxown", "L3+R3 effect at a lower render: no memory of its own (V0.9 TEST 6 fix off)"},
     {ST_G_DIAG, "nohazefix", "heat-haze input not zeroed after a live render change (#194 off, live)"},
     {ST_G_DIAG, "off-copy", "Mode OFF / UNLOCKED: frames copied as before, not the game's own flip (live)"},
+    {ST_G_DIAG, "sameframe", "same-frame: each block right after its own frame, ~1 game frame less latency (at launch)"},
+    {ST_G_DIAG, "sf-cpucopy", "same-frame: the CPU copies each frame and the GPU waits for it, as at first (GPU copy by default; at launch)"},
+    {ST_G_DIAG, "copy1", "frame copy on one thread, as upstream (two helper threads by default; at launch)"},
+    {ST_G_DIAG, "evenpace", "flip pacing: even spreading below the display rate, for a VRR TV; adds latency (live)"},
     {ST_G_DIAG, "noevenpace", "flip pacing: no even spreading when the game is slower than the display (live)"},
+    {ST_G_DIAG, "nodrain", "VideoOut queue drain with FSR3 only, as upstream (live)"},
     {ST_G_DIAG, "noflipspace", "flip pacing off: a block's frames go out back to back as in v0.9 (live)"},
     {ST_G_DIAG, "fliptimes", "test: logs when each frame reached the screen (run file line \"flip times\", live)"},
     {ST_G_DIAG, "sharp1-hdr-off", "10-bit (HDR): sharpening per generated frame as before (live)"},

@@ -1,4 +1,8 @@
 /* loop_label_inline.inc (from loop_label_multi_3thread.inc) - the frame loop with 1 or 2 generated frames per real frame (2026-11-28, "40->120").
+ * Modified by LenonART, 2026-12-12 (ps5-mvfg-next, see NOTICE.md): latency timestamps, the queue drain for every generator.
+ * Modified by LenonART, 2026-12-14: same-frame mode (/data/ps5-fg-sameframe), 4 chain slots, build_block / sf_prebuild.
+ * Modified by LenonART, 2026-12-14: the frame copy split over the worker and two helper threads (/data/ps5-fg-copy1: one).
+ * Modified by LenonART, 2026-12-14: same-frame's frame copy by the GPU inside each block (DMA; /data/ps5-fg-sf-cpucopy: the CPU's).
  * Staged as /tmp/loop_label.inc by setup.sh when G6_MULTIGEN=1; loop_label_paced.inc (item 15, the proven
  * 30->60 loop) stays the default. Same design as the paced loop (HANDOFF items 11-15), generalised:
  *  - before arming, module_start times the display's vblank on the game's handle (measure_refresh):
@@ -38,6 +42,37 @@ static uint64_t g_label_wait_ns = 0, g_label_timeouts = 0, g_real_flips = 0, g_r
 static uint64_t g_label_fallbacks = 0;
 static int32_t g_last_real_rc = 0;
 static uint64_t g_arms = 1, g_pauses = 0, g_real_fallback_flips = 0;
+/* same-frame mode (LenonART, 2026-12-14; /data/ps5-fg-sameframe, read once when the loop arms): frame n's block goes
+ * into frame n's OWN flip command buffer, right after its label, instead of frame n+1's - the real frame and its generated
+ * one reach the screen one whole game frame (its GPU time, ~30 ms on a base PS5) sooner. The cost: the GPU waits in that
+ * command buffer for the worker's copy of frame n into the ring (~3-4 ms a frame) before the next frame's work.
+ * How: the worker builds block n+1 while frame n is published (it touches no pixels: see worker_frame), the hook takes
+ * block n, and every pass that prepared frame n+1's motion / depth / UI mask for the next block (pass 0, FSR3's pass 11,
+ * pass 11) now prepares frame n's for this one, told n - 1 (the early snapshot's own trick): no shader changes. */
+static bool g_sf = false;
+static uint64_t g_sf_prebuilt = 0, g_sf_noblock = 0, g_sf_late = 0;
+/* LenonART 2026-12-14b: same-frame's GPU copy. The wait above cost a base PS5 ~27 -> ~20 real fps: the GPU sat idle while
+ * the worker woke on frame n's label, copied ~33 MB on the CPU and raised the flag, and the game's next frame queued
+ * behind it. Now the block itself copies: it waits for frame n's label (the hook's release already wrote the game's
+ * caches back), copies the game's buffer into the ring with the command processor's DMA (DMA_DATA, L2 to L2, the
+ * driver's own encoding), and invalidates the shader caches before the chain reads it. The worker raises the copy
+ * flag as soon as the ring image is free (the present thread is past it), not after a copy. The DMA's source is the
+ * game's buffer of that flip, written into the block by the hook. /data/ps5-fg-sf-cpucopy: the CPU copy, as before.
+ * A block the hook missed: the present thread copies that frame into the ring itself (as the worker did). */
+static bool g_sf_gpucopy = false;
+static uint64_t g_sf_gpu_blocks = 0, g_sf_gpu_fallbacks = 0;
+static volatile uint64_t *g_sf_fence = nullptr; /* GPU-written: the cache barrier after the DMA (label page + 256) */
+/* the driver's packets (driver/ps5vk_private.h, pcsx2-vk vk-285-59/60/72), copied: the driver is linked prebuilt */
+#define SF_WAIT_HEADER 0xc0079300u     /* WAIT_REG_MEM64 */
+#define SF_WAIT_GEQUAL_ME 0x06000015u  /* PS5VK_GPU_BARRIER_WAIT_GEQUAL without the PFP bit: the wait on the ME */
+#define SF_WAIT_POLL 0x40u
+#define SF_REL_HEADER 0xc0064900u      /* RELEASE_MEM */
+#define SF_REL_EVENT 0x0000c52du       /* end of pipe, GLV_INV | GL1_INV */
+#define SF_REL_DATA 0x20000000u
+#define SF_DMA_HEADER 0xc0055000u
+#define SF_DMA_L2_TO_L2 0x60300000u
+#define SF_DMA_CP_SYNC 0x80000000u
+#define SF_DMA_MAX 0x3ffffe0u
 /* diagnostic (final-1160 build 11): a trace of the pacing anomalies behind the dropped frames, with times, in
  * /data/ps5-framegen-logs/ps5-fg-events.txt (at most 4000 lines a session; nothing is written while all is well) */
 static uint64_t g_ev_n = 0, g_late_blocks = 0;
@@ -355,7 +390,12 @@ static uint32_t take_buffer(int32_t handle)
 #include <immintrin.h>
 extern "C" void ps5vk_flush_cpu_cache_nofence(const void *address, size_t bytes); /* the driver's, no fence */
 static uint64_t g_flush_ns = 0, g_ntcopy_ns = 0, g_copies = 0;
-__attribute__((target("avx2,clflushopt"))) static void frame_copy(void *dst, const void *src, size_t bytes, bool gpu_src)
+/* LenonART 2026-12-14: one part of the copy (flush its source lines, stream it); *flush_ns gets the flush's time.
+ * frame_copy splits a frame over the worker and PCOPY_HELPERS helper threads: one Zen 2 core takes ~5 ms a frame
+ * (flush_ms + stream_ms in the pipeline line), short of what the memory gives several cores - and the GPU waits for
+ * the end of it (the copy flag), which in same-frame mode is time on the game's own GPU frame. */
+__attribute__((target("avx2,clflushopt"))) static void copy_part(void *dst, const void *src, size_t bytes, bool gpu_src,
+                                                                 uint64_t *flush_ns)
 {
     const uint64_t t0 = tsc();
     if (gpu_src)
@@ -387,13 +427,134 @@ __attribute__((target("avx2,clflushopt"))) static void frame_copy(void *dst, con
     if (n * 128 < bytes)
         memcpy(d, s, bytes - n * 128);
     _mm_sfence();
+    if (flush_ns)
+        *flush_ns = TSC_NS(t0, t1);
+}
+/* the helpers: they poll for a job (no wait primitive is imported here), fast only while the worker waits for a frame */
+#define PCOPY_HELPERS 2u
+struct pcopy_job
+{
+    uint8_t *dst;
+    const uint8_t *src;
+    size_t bytes;
+    bool gpu_src;
+};
+static pcopy_job g_pc_job[PCOPY_HELPERS];
+static volatile uint64_t g_pc_gen = 0;            /* bumped once per frame: every helper has a new part */
+static volatile uint64_t g_pc_done[PCOPY_HELPERS]; /* the generation each helper has finished */
+static volatile uint64_t g_pc_hot_until = 0;      /* tsc(): poll every 20 us until then (pcopy_arm) */
+static bool g_pc_on = false;
+static bool g_pc_busy = false;
+static uint32_t g_pc_started = 0;
+static uint64_t g_pc_copies = 0, g_pc_late = 0;
+alignas(0x4000) static uint8_t g_pc_stack[PCOPY_HELPERS][64u * 1024u];
+static void *pcopy_thread(void *arg)
+{
+    const uint32_t i = (uint32_t)(uintptr_t)arg;
+    uint64_t seen = __atomic_load_n(&g_pc_gen, __ATOMIC_ACQUIRE);
+    for (;;)
+    {
+        const uint64_t g = __atomic_load_n(&g_pc_gen, __ATOMIC_ACQUIRE);
+        if (g != seen)
+        {
+            seen = g;
+            const pcopy_job j = g_pc_job[i];
+            copy_part(j.dst, j.src, j.bytes, j.gpu_src, nullptr);
+            __atomic_store_n(&g_pc_done[i], g, __ATOMIC_RELEASE);
+            continue;
+        }
+        usleep(tsc() < __atomic_load_n(&g_pc_hot_until, __ATOMIC_ACQUIRE) ? 20 : 1000);
+    }
+    return nullptr;
+}
+/* /data/ps5-fg-copy1: one thread, as upstream (read once, at launch) */
+static void pcopy_start(void)
+{
+    if (g_pc_started)
+        return;
+    if (sw_on("/data/ps5-fg-copy1"))
+    {
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "copy: one thread (/data/ps5-fg-copy1)\n");
+        return;
+    }
+    for (uint32_t i = 0; i < PCOPY_HELPERS; i++)
+    {
+        pthread_attr_t attr;
+        pthread_t th = {};
+        int rc = -99;
+        if (pthread_attr_init(&attr) == 0)
+        {
+            if (pthread_attr_setstack(&attr, g_pc_stack[i], sizeof(g_pc_stack[i])) == 0)
+                rc = pthread_create(&th, &attr, pcopy_thread, (void *)(uintptr_t)i);
+            pthread_attr_destroy(&attr);
+        }
+        if (rc != 0)
+            break;
+        g_pc_started++;
+    }
+    g_pc_on = g_pc_started == PCOPY_HELPERS;
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "copy: %u helper threads started (%s)\n", g_pc_started,
+         g_pc_on ? "each frame copied in 3 parts at once" : "one thread");
+}
+/* the worker is about to wait for a frame's label: the helpers poll fast for the next 60 ms */
+static void pcopy_arm(void)
+{
+    if (g_pc_on)
+        __atomic_store_n(&g_pc_hot_until, tsc() + 60000ull * 1596ull, __ATOMIC_RELEASE);
+}
+static void frame_copy(void *dst, const void *src, size_t bytes, bool gpu_src)
+{
+    const uint64_t t0 = tsc();
+    uint64_t fl = 0;
+    const size_t part = (bytes / (PCOPY_HELPERS + 1u)) & ~(size_t)127;
+    /* the worker (the ring copy) and the present thread (show) both copy: one of them at a time gets the helpers */
+    bool expect = false;
+    if (!g_pc_on || part < (1u << 20) ||
+        !__atomic_compare_exchange_n(&g_pc_busy, &expect, true, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        copy_part(dst, src, bytes, gpu_src, &fl);
+    else
+    {
+        const uint64_t g = __atomic_load_n(&g_pc_gen, __ATOMIC_RELAXED) + 1u;
+        for (uint32_t i = 0; i < PCOPY_HELPERS; i++)
+        {
+            /* the worker copies the first part, the helpers the others (the last takes what the rounding leaves) */
+            const size_t off = part * (i + 1u);
+            g_pc_job[i] = pcopy_job{(uint8_t *)dst + off, (const uint8_t *)src + off,
+                                    i + 1u == PCOPY_HELPERS ? bytes - off : part, gpu_src};
+        }
+        __atomic_store_n(&g_pc_gen, g, __ATOMIC_RELEASE);
+        copy_part(dst, src, part, gpu_src, &fl);
+        const uint64_t w = tsc();
+        bool late = false;
+        for (uint32_t i = 0; i < PCOPY_HELPERS; i++)
+            while (__atomic_load_n(&g_pc_done[i], __ATOMIC_ACQUIRE) != g)
+            {
+                const uint64_t ns = TSC_NS(w, tsc());
+                if (ns > 500000ull)
+                    late = true;
+                if (ns > 50000000ull)
+                {
+                    /* a helper is stuck: its part by the worker (the same bytes again if it was only slow), and one
+                     * thread from now on */
+                    copy_part(g_pc_job[i].dst, g_pc_job[i].src, g_pc_job[i].bytes, gpu_src, nullptr);
+                    g_pc_on = false;
+                    break;
+                }
+                usleep(0);
+            }
+        if (late)
+            g_pc_late++; /* the worker waited over 0.5 ms for a helper after its own part */
+        g_pc_copies++;
+        __atomic_store_n(&g_pc_busy, false, __ATOMIC_RELEASE);
+    }
     const uint64_t t2 = tsc();
-    g_flush_ns += TSC_NS(t0, t1);
-    g_ntcopy_ns += TSC_NS(t1, t2);
+    g_flush_ns += fl; /* the worker's own part's flush */
+    g_ntcopy_ns += TSC_NS(t0, t2) - fl;
     g_copies++;
 }
 
 #include "antilag.inc" /* Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg-antilag) */
+#include "latency.inc" /* LenonART: input-to-screen latency of each real frame (the "latency:" line) */
 #include "menu.inc" /* the in-game menu: pad hook, the /data switches, blended into every shown frame while open */
 
 /* ---- spacing of the flips inside one block (VRR-safe, no switch) ----
@@ -423,7 +584,7 @@ static uint64_t g_pace_waits = 0, g_pace_wait_ns = 0;
  * No VRR switch: VideoOut has no query for it that this build knows, and the rule is the same for both outputs - a
  * fixed-refresh output shows one flip per vblank whatever the spacing, so a rate its refresh does not divide (90 on
  * 120 Hz) is 3 frames in 4 vblanks either way. /data/ps5-fg-noevenpace turns the even spacing off (live). */
-static volatile bool g_even_off = false;       /* the opt-out switch (poll_live_switches) */
+static volatile bool g_even_off = true;        /* LenonART: off until /data/ps5-fg-evenpace (poll_live_switches) */
 /* test aid (2026-12-05): /data/ps5-fg-noflipspace (live) turns ALL spacing off - a block's flips go out back to back
  * as before this change - for an A/B on one build, and a way back if a fixed-refresh TV ever shows repeated frames */
 static volatile bool g_space_off = false;
@@ -925,9 +1086,11 @@ static void poll_live_switches(void)
                  g_game_fps, g_game_step, g_game_fps_why, g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
         }
     }
-    /* even pacing is automatic (see pace_gap_ticks); the folder /data/ps5-fg-noevenpace turns it off, live */
+    /* even pacing (see pace_gap_ticks). LenonART 2026-12-12: OFF by default - on a fixed-refresh TV it only holds the
+     * real frame (up to a vblank, measured 23 ms gaps at 22 fps) and the picture is the same; the folder
+     * /data/ps5-fg-evenpace turns it on (a VRR TV), /data/ps5-fg-noevenpace still forces it off. Live. */
     {
-        const bool off = sw_on("/data/ps5-fg-noevenpace");
+        const bool off = sw_on("/data/ps5-fg-noevenpace") || !sw_on("/data/ps5-fg-evenpace");
         if (off != g_even_off)
         {
             g_even_off = off;
@@ -1098,6 +1261,7 @@ static void label_counters_append(void)
 {
     inline_counters_append();
     antilag_counters_append();
+    latency_counters_append();
     {
         /* VideoOut's own count of flips it has shown (status word 0) and the TSC now: two samples give the shown rate,
          * which on a fixed-refresh output at its full rate is one new frame per vblank (fewer = repeated frames) */
@@ -1124,12 +1288,13 @@ static void label_counters_append(void)
     }
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "pipeline: present thread %s jobs %llu torn_skips %llu ring_waits %llu (%llu ms) queue_max %llu direct %llu "
-         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu\n",
+         "last_present_us %llu | copies %llu flush_ms %llu stream_ms %llu | split %llu (helpers %u, late %llu)\n",
          g_present_thread_ok ? "on" : "OFF", (unsigned long long)g_present_jobs, (unsigned long long)g_torn_skips,
          (unsigned long long)g_ring_waits, (unsigned long long)(g_ring_wait_ns / 1000000ull),
          (unsigned long long)g_queue_max, (unsigned long long)g_direct_frames,
          (unsigned long long)(g_present_last_ns / 1000), (unsigned long long)g_copies,
-         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull));
+         (unsigned long long)(g_flush_ns / 1000000ull), (unsigned long long)(g_ntcopy_ns / 1000000ull),
+         (unsigned long long)g_pc_copies, g_pc_started, (unsigned long long)g_pc_late);
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "no-gen frames: direct_flips %llu copied %llu switches %llu waited_for_present %llu (direct flip %s)\n",
          (unsigned long long)g_off_gpu_flips, (unsigned long long)g_off_copied, (unsigned long long)g_off_switches,
@@ -1194,6 +1359,7 @@ static bool wait_label(uint32_t seq)
         {
             const uint64_t done_t = tsc();
             antilag_on_gpu_done(seq, done_t);
+            lat_on_gpu(seq, done_t);
             g_label_wait_ns += TSC_NS(t0, done_t);
 #if G6_MVVIEW
             if (looked)
@@ -1333,9 +1499,11 @@ struct chain_slot
     uint64_t seq;
     uint32_t words;
     uint32_t gens; /* generated frames the chain writes (0: LSFG still building its history) */
+    uint32_t dma_at, dma_n; /* same-frame GPU copy: the first DMA packet's word, how many (0: none, the CPU copies) */
     uint32_t buf[INLINE_MAX_WORDS];
 };
-static chain_slot g_slots[3];
+#define CHAIN_SLOTS 4u /* 3 upstream; same-frame builds one block ahead, so one more (LenonART) */
+static chain_slot g_slots[CHAIN_SLOTS];
 static volatile bool g_inline_on = true;
 static bool g_layout_checked = false;
 static volatile uint64_t *g_copy_flag = nullptr; /* CPU-written, GPU-waited: the last frame copied into the ring */
@@ -1343,6 +1511,63 @@ static volatile uint32_t *g_chain_marker = nullptr; /* GPU-written: the last cha
 static uint64_t g_inline_calls = 0, g_inline_misses = 0, g_inline_bad = 0, g_build_fails = 0, g_inline_words = 0;
 static uint64_t g_marker_timeouts = 0, g_marker_wait_ns = 0;
 static int64_t g_nop_delta = 0; /* what sceAgcCbNop moved the write pointer by, the first time */
+
+/* same-frame GPU copy (LenonART 2026-12-14b, see g_sf_gpucopy): the block's copy prefix */
+static uint32_t *sf_put_wait(uint32_t *p, const volatile void *at, uint32_t value)
+{
+    const uint64_t a = (uint64_t)(uintptr_t)at;
+    p[0] = SF_WAIT_HEADER;
+    p[1] = SF_WAIT_GEQUAL_ME;
+    p[2] = (uint32_t)a;
+    p[3] = (uint32_t)(a >> 32);
+    p[4] = value;
+    p[5] = 0;
+    p[6] = UINT32_MAX;
+    p[7] = 0; /* the high word is not compared: a 32-bit label / value */
+    p[8] = SF_WAIT_POLL;
+    return p + 9;
+}
+static uint32_t sf_dma_packets(size_t bytes) { return (uint32_t)((bytes + SF_DMA_MAX - 1) / SF_DMA_MAX); }
+/* words of the copy prefix: wait label, wait flag, the DMA packets, the barrier (release + wait) */
+static uint32_t sf_prefix_words(size_t bytes) { return 9u + 9u + sf_dma_packets(bytes) * 7u + 8u + 9u; }
+/* the prefix into dst; the DMA source left 0 (the hook writes it). Returns the word index of the first DMA packet. */
+static uint32_t sf_put_prefix(uint32_t *dst, uint64_t seq, const void *ring, size_t bytes)
+{
+    uint32_t *p = dst;
+    p = sf_put_wait(p, g_label, (uint32_t)seq);     /* frame seq rendered, its caches written back (the hook's label) */
+    p = sf_put_wait(p, g_copy_flag, (uint32_t)seq); /* the ring image is free (the worker: the present thread is past it) */
+    const uint32_t dma_at = (uint32_t)(p - dst);
+    const uint32_t k = sf_dma_packets(bytes);
+    uint64_t to = (uint64_t)(uintptr_t)ring;
+    size_t left = bytes;
+    for (uint32_t i = 0; i < k; i++)
+    {
+        const uint32_t b = (uint32_t)(left < SF_DMA_MAX ? left : SF_DMA_MAX);
+        p[0] = SF_DMA_HEADER;
+        p[1] = SF_DMA_L2_TO_L2 | (i + 1 == k ? SF_DMA_CP_SYNC : 0u);
+        p[2] = 0; /* the source: the hook */
+        p[3] = 0;
+        p[4] = (uint32_t)to;
+        p[5] = (uint32_t)(to >> 32);
+        p[6] = b & 0x3ffffffu;
+        p += 7;
+        to += b;
+        left -= b;
+    }
+    /* the barrier: everything above done, the shader caches invalidated (the chain then reads the new ring image) */
+    const uint64_t f = (uint64_t)(uintptr_t)g_sf_fence;
+    p[0] = SF_REL_HEADER;
+    p[1] = SF_REL_EVENT;
+    p[2] = SF_REL_DATA;
+    p[3] = (uint32_t)f;
+    p[4] = (uint32_t)(f >> 32);
+    p[5] = (uint32_t)seq;
+    p[6] = 0;
+    p[7] = 0;
+    p += 8;
+    p = sf_put_wait(p, g_sf_fence, (uint32_t)seq);
+    return dma_at;
+}
 
 static void raise_copy_flag(uint64_t seq)
 {
@@ -1354,11 +1579,11 @@ static void raise_copy_flag(uint64_t seq)
 }
 
 /* the hook, on the game's flip thread: frame prev's block after this frame's label (`label` = that packet) */
-static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
+static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev, uint32_t game_index)
 {
     if (!g_inline_on || prev == 0 || cb == nullptr || !sceAgcCbNop)
         return;
-    chain_slot &s = g_slots[prev % 3];
+    chain_slot &s = g_slots[prev % CHAIN_SLOTS];
     int ready = SLOT_READY;
     if (s.seq != prev || !__atomic_compare_exchange_n(&s.state, &ready, SLOT_CALLED, false, __ATOMIC_ACQ_REL,
                                                       __ATOMIC_ACQUIRE))
@@ -1395,6 +1620,18 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
         return;
     }
     memcpy(p, s.buf, (size_t)s.words * sizeof(uint32_t));
+    if (s.dma_n != 0)
+    {
+        /* same-frame GPU copy: the DMA reads the game's buffer of this very flip */
+        uint64_t from = game_buf(game_index);
+        for (uint32_t i = 0; i < s.dma_n; i++)
+        {
+            uint32_t *const d = p + s.dma_at + i * 7u;
+            d[2] = (uint32_t)from;
+            d[3] = (uint32_t)(from >> 32);
+            from += SF_DMA_MAX;
+        }
+    }
     if (delta == (int64_t)s.words + 1)
         p[s.words] = 0xffff1000u; /* a one-word type-3 NOP for the extra word */
     g_inline_calls++;
@@ -1525,6 +1762,8 @@ static void present_now(const present_job &j)
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
         (void)show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc);
+        if (rc == 0)
+            lat_on_shown(j.seq, tsc(), shown > 0, vo_pending(h), g_vblank_ticks);
         if (capture)
         {
             if (j.gens >= 1 && (int)j.gens + 2 <= g_cap_n && g_cap_have == 1 + (int)j.gens && j.seq == g_cap_seq0 + 1)
@@ -1613,6 +1852,7 @@ struct frame_job
     const void *frame;  /* LSFG's ring image with this frame (the real one) */
     bool chained;       /* a block was built for it (its slot holds the decision) */
     int post_slot;      /* the block sharpened the real frame into this picture of post_rcas.inc's (-1: it did not) */
+    bool gpucopy;       /* same-frame: the block copies the frame into the ring itself (only if it runs) */
 };
 #define FJOB_RING 8
 static frame_job g_fjobs[FJOB_RING];
@@ -1630,7 +1870,7 @@ static void present_frame_job(const frame_job &j)
     bool chain_ran = false; /* its marker was reached: everything in the block ran */
     if (j.chained)
     {
-        chain_slot &s = g_slots[j.seq % 3];
+        chain_slot &s = g_slots[j.seq % CHAIN_SLOTS];
         /* the hook of seq+1 takes the block or not; with no next frame for 1.5 periods (a pause), it is missed */
         const uint64_t w0 = tsc();
         for (;;)
@@ -1642,7 +1882,7 @@ static void present_frame_job(const frame_job &j)
              * nobody will take it now, so it is missed at once. Waiting the 1.5 periods below for it made the present
              * thread late, the worker waited for the present thread, the next block was late too - one late block
              * turned into a second of dropped frames and a pause (the trace on 11.60). */
-            if ((int64_t)(__atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) - j.seq) > 0)
+            if ((int64_t)(__atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) - j.seq) > (g_sf ? -1 : 0)) /* same-frame: hook j itself */
             {
                 int ready = SLOT_READY;
                 if (__atomic_compare_exchange_n(&s.state, &ready, SLOT_MISSED, false, __ATOMIC_ACQ_REL,
@@ -1690,6 +1930,13 @@ static void present_frame_job(const frame_job &j)
                 g_marker_timeouts++;
         }
     }
+    /* same-frame GPU copy: the block did not run, so neither did its copy - the frame into the ring here, as the worker
+     * did (the next block reads it as its previous frame) */
+    if (j.gpucopy && !chain_ran)
+    {
+        frame_copy((void *)j.frame, (const void *)(uintptr_t)game_buf(j.f.buf), (size_t)g_buf_bytes, true);
+        g_sf_gpu_fallbacks++;
+    }
     /* this frame's chain is over (it ran, or it was missed): the worker may copy into the ring image it read */
     __atomic_store_n(&g_present_started, j.seq, __ATOMIC_RELEASE);
 #if G6_MVVIEW
@@ -1708,21 +1955,23 @@ static void present_frame_job(const frame_job &j)
     if (chain_ran && g_fg_tags_cpu)
     {
         ps5vk_flush_cpu_cache((const void *)&g_fg_tags_cpu[FG_TAG_MVC], 12);
-        const uint32_t bad = g_fg_tags_cpu[FG_TAG_MVC + (uint32_t)((j.seq + 1ull) % 3ull)];
+        const uint32_t bad = g_fg_tags_cpu[FG_TAG_MVC + (uint32_t)((j.seq + (g_sf ? 0ull : 1ull)) % 3ull)];
         if (bad > g_fg_mv_corrupt_max)
             g_fg_mv_corrupt_max = bad;
         if (bad >= 64u)
             g_fg_mv_corrupt_blocks++;
     }
     const bool use_post = chain_ran && j.post_slot >= 0 && j.post_slot < 3 && g_post_mapped[j.post_slot] != nullptr;
-    present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : j.frame, use_post});
+    /* the ring image the GPU copied into is GPU-written too: flushed before the CPU reads it */
+    present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : j.frame,
+                            use_post || (j.gpucopy && chain_ran)});
 #else
     present_now(present_job{j.f, j.seq, gens, j.target, j.frame, false});
 #endif
 #if G6_MVVIEW
     /* after the frame is on screen; the save itself runs on mvview's writer thread */
     mvview_after_chain(j.seq, chain_ran, j.chained,
-                       j.chained ? __atomic_load_n(&g_slots[j.seq % 3].state, __ATOMIC_ACQUIRE) : -1, g_inline_misses);
+                       j.chained ? __atomic_load_n(&g_slots[j.seq % CHAIN_SLOTS].state, __ATOMIC_ACQUIRE) : -1, g_inline_misses);
 #endif
 }
 
@@ -1755,6 +2004,7 @@ alignas(0x4000) static uint8_t g_present_stack[512u * 1024u];
 static void start_present_thread(void)
 {
     start_hk_thread();
+    pcopy_start(); /* LenonART: the frame copy's helper threads */
     pthread_attr_t attr;
     pthread_t th = {};
     int rc_set = -99, rc_create = -99;
@@ -1780,6 +2030,9 @@ static void start_present_thread(void)
     /* the copy flag and the chain marker share the frame label's GPU-visible page (zeroed at allocation) */
     g_copy_flag = (volatile uint64_t *)((volatile uint8_t *)g_label + 64);
     g_chain_marker = (volatile uint32_t *)((volatile uint8_t *)g_label + 128);
+    g_sf_fence = (volatile uint64_t *)((volatile uint8_t *)g_label + 256); /* same-frame GPU copy's barrier */
+    *g_sf_fence = 0;
+    ps5vk_flush_cpu_cache((const void *)g_sf_fence, 8);
 #if G6_MVFG
     {
         /* the early snapshot (mvfg.inc): its own command buffers (a block's tables must outlive it) and marker */
@@ -1817,7 +2070,7 @@ static void direct_frame(const label_slot &f, uint64_t seq)
  * Anti-Lag (the label wait, which holds up nothing on screen now) */
 static void gpu_flip_frame(const label_slot &f, uint64_t seq)
 {
-    g_slots[seq % 3].state = SLOT_NONE;
+    g_slots[seq % CHAIN_SLOTS].state = SLOT_NONE;
     drain_presents();
     raise_copy_flag(seq);
     g_off_gpu_flips++;
@@ -1864,47 +2117,19 @@ static void request_counters(void)
 #endif
         write_counters("running");
 }
-static void worker_frame(const label_slot &f, uint64_t seq, bool first)
+/* step 1 of worker_frame, on its own (LenonART 2026-12-14): record frame seq's chain and build it into its slot.
+ * It touches no pixels. Upstream: for the frame being published. Same-frame mode: for the NEXT frame, so it is in its slot
+ * before that frame's hook (sf_prebuild). The block keeps its own command buffer (the ring, also with onecmd: a block
+ * built ahead must not lose its tables to the next recording). */
+struct built_block
 {
-    g_flips++;
-    const int32_t h = (int32_t)f.handle;
-    if (!g_stopped)
-    {
-        /* every vblank on the handle while we run (the hook holds the game at its base rate) */
-        g_handle = (int64_t)h;
-        g_rate_rc = sceVideoOutSetFlipRate(h, g_hold2 ? 1 : 0); /* 2 vblanks a flip while 30 -> 60 is held */
-        g_rate_calls++;
-    }
-    if (f.gpu_flip)
-    {
-        gpu_flip_frame(f, seq);
-        if (first && g_backend)
-            g_backend->Reset();
-        request_counters();
-        return;
-    }
-    const uint32_t gens = g_gens;
-    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
-    /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
-    if (first || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() || !g_copy_flag)
-    {
-        g_slots[seq % 3].state = SLOT_NONE;
-        if (gens == 0)
-            g_off_copied++;
-        direct_frame(f, seq);
-        if (first && g_backend)
-            g_backend->Reset();
-        /* frame generation OFF (gens 0) runs every frame through here: its real frames still reach the counters
-         * file, which the auto-launcher judges an OFF session by (#71) - it used to stop updating with OFF */
-        request_counters();
-        return;
-    }
-
-    /* 1. the chain, recorded and built into this frame's slot AT ONCE: it touches no pixels, so it waits for
-     *    nothing - the block is ready long before the hook of seq+1 looks for it (waiting here first, for the ring
-     *    image, made the hook miss blocks whenever the GPU was busy: 116 of 720 at flow 1.0). The block slot was
-     *    seq-3's, copied into the game's DCB at hook seq-2. */
-    chain_slot &s = g_slots[seq % 3];
+    void *frame;
+    int post_slot;
+    bool built;
+};
+static built_block build_block(uint64_t seq, uint32_t gens)
+{
+    chain_slot &s = g_slots[seq % CHAIN_SLOTS];
     __atomic_store_n(&s.state, SLOT_NONE, __ATOMIC_RELEASE);
 #if G6_MVFG
     /* LSFG with 10-bit display buffers (lsfg_hdr.inc): this block's view descriptors, and LSFG's history restart when
@@ -1920,7 +2145,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     int post_slot = -1;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     /* item 50: this block's own command buffer, so its tables outlive the next recordings until it has run */
-    VkCommandBuffer const cmd = g_cmd_ring_ok && g_cmd_ring_on ? g_cmds[seq % CMD_RING] : g_cmd;
+    VkCommandBuffer const cmd = g_cmd_ring_ok && (g_cmd_ring_on || g_sf) ? g_cmds[seq % CMD_RING] : g_cmd;
     if (vkResetCommandBuffer(cmd, 0) == VK_SUCCESS && vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS)
     {
 #if G6_MVFG
@@ -1932,7 +2157,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         /* the sharpening pass, once (post_rcas.inc): the real frame's dispatch before the generator's, which then
          * builds its frames from the sharpened pictures. FSR3 or MOTION. */
         {
-            const chain_slot &ps = g_slots[(seq - 1) % 3];
+            const chain_slot &ps = g_slots[(seq - 1) % CHAIN_SLOTS];
             const bool prev_ran = ps.seq == seq - 1 && __atomic_load_n(&ps.state, __ATOMIC_ACQUIRE) == SLOT_CALLED;
             const bool gen_fsr3 = g_fsr3_on && g_fsr3_ready;
             post_slot = post_rcas_once(cmd, seq, ring_idx, gen_fsr3,
@@ -1949,7 +2174,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
             lsfg_guard_record(cmd, seq, gens, target, has_gens);
 #else
         {
-            const chain_slot &ps = g_slots[(seq - 1) % 3];
+            const chain_slot &ps = g_slots[(seq - 1) % CHAIN_SLOTS];
             const bool prev_ran = ps.seq == seq - 1 && __atomic_load_n(&ps.state, __ATOMIC_ACQUIRE) == SLOT_CALLED;
             post_slot = post_rcas_once(cmd, seq, ring_idx, false, g_fg_on && g_fg_ready && !g_fg_copy, prev_ran);
         }
@@ -1974,8 +2199,19 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 #endif
         if (vkEndCommandBuffer(cmd) == VK_SUCCESS)
         {
-            const uint32_t n = ps5vk_ps5_build_inline(cmd, s.buf, INLINE_MAX_WORDS, (const void *)g_copy_flag,
-                                                       (uint32_t)seq, (uint32_t *)g_chain_marker, (uint32_t)seq);
+            /* same-frame GPU copy: the copy prefix first, then the chain without the driver's flag wait */
+            const bool gpucopy = g_sf && g_sf_gpucopy && g_sf_fence && frame && g_buf_bytes;
+            const uint32_t pre = gpucopy ? sf_prefix_words((size_t)g_buf_bytes) : 0u;
+            uint32_t n = ps5vk_ps5_build_inline(cmd, s.buf + pre, INLINE_MAX_WORDS - pre,
+                                                gpucopy ? nullptr : (const void *)g_copy_flag, (uint32_t)seq,
+                                                (uint32_t *)g_chain_marker, (uint32_t)seq);
+            s.dma_n = 0;
+            if (n != 0 && gpucopy)
+            {
+                s.dma_at = sf_put_prefix(s.buf, seq, frame, (size_t)g_buf_bytes);
+                s.dma_n = sf_dma_packets((size_t)g_buf_bytes);
+                n += pre;
+            }
             if (n != 0)
             {
                 s.seq = seq;
@@ -1992,13 +2228,121 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         }
     }
 #if G6_MVFG
-    es_build(seq + 2); /* after this frame's chain: recorded in the order they run (chain seq, then frame seq+2's snapshot) */
+    if (!g_sf)
+        es_build(seq + 2); /* after this frame's chain: recorded in the order they run (chain seq, then frame seq+2's snapshot) */
 #endif
+    return built_block{frame, post_slot, built};
+}
 
+/* same-frame: the block built ahead for the next frame (worker_frame) */
+struct sf_pending
+{
+    uint64_t seq;
+    built_block b;
+};
+static sf_pending g_sf_next = {};
+static void sf_prebuild(uint64_t next, uint32_t gens)
+{
+    if (!g_sf || gens == 0 || !g_inline_on || !sceAgcCbNop || !g_backend->FrameMapped() || !g_copy_flag)
+    {
+        g_sf_next.seq = 0;
+        return;
+    }
+    /* its slot last held block next - CHAIN_SLOTS: the present thread must be past it (normally long since) */
+    const uint64_t w0 = tsc();
+    while ((int64_t)(__atomic_load_n(&g_present_started, __ATOMIC_ACQUIRE) - (next - CHAIN_SLOTS)) < 0 &&
+           TSC_NS(w0, tsc()) < 50000000ull && !g_stopped)
+        usleep(100);
+    g_sf_next.b = build_block(next, gens);
+    g_sf_next.seq = next;
+    g_sf_prebuilt++;
+}
+
+static void worker_frame(const label_slot &f, uint64_t seq, bool first)
+{
+    g_flips++;
+    const int32_t h = (int32_t)f.handle;
+    if (!g_stopped)
+    {
+        /* every vblank on the handle while we run (the hook holds the game at its base rate) */
+        g_handle = (int64_t)h;
+        g_rate_rc = sceVideoOutSetFlipRate(h, g_hold2 ? 1 : 0); /* 2 vblanks a flip while 30 -> 60 is held */
+        g_rate_calls++;
+    }
+    if (f.gpu_flip)
+    {
+        gpu_flip_frame(f, seq);
+        if (first && g_backend)
+            g_backend->Reset();
+        request_counters();
+        return;
+    }
+    const uint32_t gens = g_gens;
+    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
+    /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
+    if (first || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() || !g_copy_flag)
+    {
+        g_slots[seq % CHAIN_SLOTS].state = SLOT_NONE;
+        if (gens == 0)
+            g_off_copied++;
+        direct_frame(f, seq);
+        if (first && g_backend)
+            g_backend->Reset();
+        sf_prebuild(seq + 1, gens); /* same-frame: the next frame's block (nothing when generation is off) */
+        /* frame generation OFF (gens 0) runs every frame through here: its real frames still reach the counters
+         * file, which the auto-launcher judges an OFF session by (#71) - it used to stop updating with OFF */
+        request_counters();
+        return;
+    }
+
+    /* 1. the chain, recorded and built into this frame's slot AT ONCE: it touches no pixels, so it waits for
+     *    nothing - the block is ready long before the hook of seq+1 looks for it (waiting here first, for the ring
+     *    image, made the hook miss blocks whenever the GPU was busy: 116 of 720 at flow 1.0). The block slot was
+     *    seq-3's, copied into the game's DCB at hook seq-2. */
+    void *frame = nullptr;
+    int post_slot = -1;
+    bool built = false;
+    const uint32_t target = (uint32_t)(seq & 1);
+    if (!g_sf)
+    {
+        const built_block b = build_block(seq, gens);
+        frame = b.frame;
+        post_slot = b.post_slot;
+        built = b.built;
+    }
+    else if (g_sf_next.seq == seq && g_sf_next.b.frame)
+    {
+        /* same-frame: this frame's block was built while the last one was published, and its hook has taken it (or
+         * missed it: present_frame_job then shows it real-only). The next frame's block, now, before this frame's label:
+         * the GPU waits for the copy below, so the worker must reach it as soon as the label lands */
+        frame = g_sf_next.b.frame;
+        post_slot = g_sf_next.b.post_slot;
+        built = g_sf_next.b.built;
+        sf_prebuild(seq + 1, gens);
+    }
+    else
+    {
+        /* same-frame, no block for this frame (the first after arming or a pause, a direct frame before it): real-only
+         * now, and a block for the next one */
+        g_sf_noblock++;
+        g_slots[seq % CHAIN_SLOTS].state = SLOT_NONE;
+        direct_frame(f, seq);
+        sf_prebuild(seq + 1, gens);
+        request_counters();
+        return;
+    }
+
+    /* same-frame GPU copy: the block copies the frame itself (g_sf_gpucopy) - no wait for the label, no CPU copy */
+    const chain_slot &gs = g_slots[seq % CHAIN_SLOTS];
+    const bool gpucopy = g_sf && built && gs.seq == seq && gs.dma_n != 0;
     /* 2. the game rendered it: into the ring - this frame's ring image was frame seq-3's, so chain seq-2 (which
      *    samples it) must be over and present seq-3 (which shows it) done (normally long since) */
-    if (f.label)
-        (void)wait_label(f.label);
+    if (!gpucopy)
+    {
+        pcopy_arm(); /* the copy follows the label: the helpers get ready */
+        if (f.label)
+            (void)wait_label(f.label);
+    }
     const uint64_t w0 = tsc();
     bool waited = false;
     /* 2026-12-01: while the frame capture writes (~300 ms an image on the present thread), the worker must not refill
@@ -2024,7 +2368,8 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                (unsigned long long)g_present_started, (unsigned long long)g_present_done);
     }
     const uint64_t t0 = tsc();
-    frame_copy(frame, src, (size_t)g_buf_bytes, true);
+    if (!gpucopy)
+        frame_copy(frame, src, (size_t)g_buf_bytes, true);
     const uint64_t t1 = tsc();
     g_copyin_ns += TSC_NS(t0, t1);
 
@@ -2038,12 +2383,19 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
             usleep(100);
     }
 #if G6_MVFG
-    lsfg_hdr_check(g_flips, seq, target, frame); /* every 600 frames: the generated frame's top bytes vs the real's */
+    if (!gpucopy) /* the GPU copy has not run yet: nothing to compare */
+        lsfg_hdr_check(g_flips, seq, target, frame); /* every 600 frames: the generated frame's top bytes vs the real's */
 #endif
     raise_copy_flag(seq);
+    if (gpucopy)
+    {
+        g_sf_gpu_blocks++;
+        if (f.label)
+            (void)wait_label(f.label); /* after the flag: Anti-Lag's and the latency line's GPU time, as before */
+    }
 
     /* 4. to the present thread */
-    queue_frame_job(frame_job{f, seq, target, frame, built, post_slot});
+    queue_frame_job(frame_job{f, seq, target, frame, built, post_slot, gpucopy});
 
     if (g_flips <= 60 || (g_flips % 6000) == 0) /* build 12: rarely - a file write on the frame worker */
         flog("/data/ps5-framegen-logs/ps5-timing.txt",
@@ -2139,10 +2491,12 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             int64_t limit = (int64_t)g_gens + 1;
             const uint64_t w0 = tsc();
             int64_t p = vo_pending((int32_t)b);
+            /* #153's drain (FSR3 only upstream); LenonART 2026-12-12: every generator, MOTION too - a second queued
+             * flip is a vblank (16.7 ms) of latency on every frame. /data/ps5-fg-nodrain brings back FSR3-only. */
 #if G6_FSR3
-            const bool drain = g_fsr3_on; /* #153's drain: with FSR3 only (owner: Arctco's FSR3 work leaves MOTION alone) */
+            const bool drain = g_fsr3_on || !sw_on("/data/ps5-fg-nodrain");
 #else
-            const bool drain = false;
+            const bool drain = !sw_on("/data/ps5-fg-nodrain");
 #endif
             if (drain && g_gens == 1 && p >= 2)
             {
@@ -2174,7 +2528,7 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             g_gate_run = 0;
             g_gate_rearms++;
         }
-        if (g_gens >= 2 && g_gate_on && g_flip_seq != 0)
+        if (g_gens >= 2 && g_gate_on && g_flip_seq != 0 && !g_sf) /* same-frame: nothing queues behind the next frame */
         {
             const uint64_t want = g_flip_seq;
             if ((int64_t)(__atomic_load_n(&g_chain_gate, __ATOMIC_ACQUIRE) - want) < 0)
@@ -2246,7 +2600,7 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
                 if (gpu_flip)
                     ret = ((fn6)g_orig_setflip)(a, b, c, d, e, f); /* the game's flip, as it asked, after the label */
                 else
-                    inline_chain_into((void *)a, done, g_flip_seq);
+                    inline_chain_into((void *)a, done, g_sf ? n : g_flip_seq, (uint32_t)c); /* same-frame: this frame's own block */
                 if (gpu_flip != g_off_prev_gpu)
                     g_off_switches++;
                 g_off_prev_gpu = gpu_flip;
@@ -2260,6 +2614,7 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
 #if G6_MVVIEW
                 mvview_on_flip(n); /* frame n's inputs (its apply ran earlier in this frame), for the calibration */
 #endif
+                lat_on_entry(n, now);
                 __atomic_store_n(&g_flip_seq, n, __ATOMIC_RELEASE);
 #if G6_MVFG
                 g_es_next_frame = n + 1; /* what the game records from here on is frame n+1 (the early snapshot) */
